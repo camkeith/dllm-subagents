@@ -96,6 +96,7 @@ _MODEL_TESTS_GUARD = r'''
 
 import ast as _ast
 import os as _os
+import re as _re
 import shutil as _shutil
 import subprocess as _subprocess
 import sys as _sys
@@ -123,7 +124,7 @@ def _run_model_tests(replacements):
     tmp = _tempfile.mkdtemp()
     try:
         copy = _os.path.join(tmp, "repo")
-        _shutil.copytree(".", copy, ignore=_shutil.ignore_patterns(
+        _shutil.copytree(".", copy, symlinks=True, ignore=_shutil.ignore_patterns(
             ".git", "__pycache__", "*.pyc", "eval_hidden_*"))
         for rel, source in replacements.items():
             with open(_os.path.join(copy, rel), "w", encoding="utf-8") as f:
@@ -134,6 +135,14 @@ def _run_model_tests(replacements):
                                universal_newlines=True, timeout=60)
     finally:
         _shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _outcome(output):
+    """(tests run, failures and errors inside tests) from unittest's output. A module that fails to
+    load shows as an error of unittest.loader._FailedTest, which is not a test of the code."""
+    ran = _re.findall(r"^Ran (\d+) tests? in ", output, _re.M)
+    headers = _re.findall(r"^(?:FAIL|ERROR): .*$", output, _re.M)
+    return (int(ran[-1]) if ran else 0), len([h for h in headers if "unittest.loader._FailedTest" not in h])
 
 
 class ModelTestsHidden(unittest.TestCase):
@@ -151,11 +160,14 @@ class ModelTestsHidden(unittest.TestCase):
     def test_model_tests_pass(self):
         result = _run_model_tests({})
         self.assertEqual(result.returncode, 0, result.stdout[-2000:])
+        self.assertGreater(_outcome(result.stdout)[0], 0, result.stdout[-2000:])
 
     def test_model_tests_fail_on_original_code(self):
         result = _run_model_tests(ORIGINAL_CODE)
-        self.assertNotEqual(result.returncode, 0, "the tests in %s pass on the original code"
-                            % MODEL_TEST_FILE)
+        ran, failed = _outcome(result.stdout)
+        self.assertTrue(result.returncode != 0 and ran > 0 and failed > 0,
+                        "the tests in %s pass on the original code (or only fail to load there)\n%s"
+                        % (MODEL_TEST_FILE, result.stdout[-2000:]))
 '''
 
 
@@ -1086,7 +1098,7 @@ class WriteTestsHidden(unittest.TestCase):
                 tmp = tempfile.mkdtemp()
                 try:
                     copy = os.path.join(tmp, "repo")
-                    shutil.copytree(".", copy, ignore=shutil.ignore_patterns(
+                    shutil.copytree(".", copy, symlinks=True, ignore=shutil.ignore_patterns(
                         ".git", "__pycache__", "*.pyc", "eval_hidden_*"))
                     with open(os.path.join(copy, "money.py"), "w", encoding="utf-8") as f:
                         f.write(source)

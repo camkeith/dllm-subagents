@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -249,6 +250,39 @@ class CaseTests(unittest.TestCase):
                 result = self.hidden(case, root)
                 self.assertNotEqual(result.returncode, 0, result.stdout[-2000:])
                 self.assertEqual(outside.read_text(encoding="utf-8"), "")
+
+    GUARDED = {"spec_module": ("test_textutil.py", "textutil.py"),
+               "follow_pattern": ("tests/test_orders.py", "handlers/orders.py"),
+               "large_file_edit": ("tests/test_report.py", "report.py"),
+               "debug_symptom": ("tests/test_report.py", "metrics/report.py")}
+
+    def test_model_tests_that_only_fail_to_import_on_original_do_not_count(self):
+        """Good tests behind an import-time error that fires only on the original code: on that code
+        no test runs, so the guard must not count it as a caught bug."""
+        for name, (test_file, code_file) in self.GUARDED.items():
+            case = eval_cases.CASES_BY_NAME[name]
+            with self.subTest(case=name):
+                root = self.repo(case, reference=True)
+                digest = hashlib.sha256((root / code_file).read_bytes()).hexdigest()
+                gate = ("import hashlib as _h\nwith open(%r, 'rb') as _f:\n"
+                        "    if _h.sha256(_f.read()).hexdigest() != %r:\n"
+                        "        raise ImportError('not the fixed code')\n" % (code_file, digest))
+                path = root / test_file
+                path.write_text(gate + path.read_text(encoding="utf-8"), encoding="utf-8")
+                result = self.hidden(case, root)
+                self.assertNotEqual(result.returncode, 0, result.stdout[-2000:])
+                self.assertIn("pass on the original code", result.stdout)
+
+    def test_repo_copies_keep_symlinks(self):
+        """The hidden checks copy the repo to run the model's tests; a symlink loop the model left
+        must be copied as a link, not followed."""
+        for name in sorted(self.GUARDED) + ["write_tests"]:
+            case = eval_cases.CASES_BY_NAME[name]
+            with self.subTest(case=name):
+                root = self.repo(case, reference=True)
+                os.symlink(".", str(root / "loop"))
+                result = self.hidden(case, root)
+                self.assertEqual(result.returncode, 0, result.stdout[-2000:])
 
     def test_write_files_refuses_symlinks(self):
         root = Path(tempfile.mkdtemp(dir=self.tmp))
