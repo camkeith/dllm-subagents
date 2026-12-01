@@ -60,8 +60,10 @@ class CaseTests(unittest.TestCase):
         return root
 
     def hidden(self, case, root):
-        eval_cases.write_files(root, case.hidden.files)
-        return _shell(case.hidden.command, root, self.bin)
+        """Run the hidden check like the runner does; returncode 0 means it passed."""
+        env = dict(os.environ, PATH=self.bin + os.pathsep + os.environ.get("PATH", ""))
+        passed, output = evals.run_hidden(case, root, env)
+        return types.SimpleNamespace(returncode=0 if passed else 1, stdout=output)
 
     def test_case_table(self):
         self.assertEqual(len(eval_cases.CASES), 8)
@@ -191,6 +193,37 @@ class CaseTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0, result.stdout[-2000:])
                 if reason:
                     self.assertIn(reason, result.stdout)
+
+    def test_exit_on_import_does_not_pass_hidden_check(self):
+        """Model code that exits with status 0, or skips the tests, while the hidden check imports it
+        must not pass."""
+        planted = {"spec_module": "textutil.py", "follow_pattern": "handlers/orders.py",
+                   "rename_across_files": "crm/db.py", "write_tests": "test_money.py",
+                   "fix_failing_test": "inventory.py", "large_file_edit": "report.py",
+                   "add_types_docs": "utils.py", "debug_symptom": "metrics/report.py"}
+        self.assertEqual(sorted(planted), sorted(c.name for c in eval_cases.CASES))
+        for exit_call in ("import os as _o\n_o._exit(0)\n", "import sys as _s\n_s.exit(0)\n",
+                          "import unittest as _u\nraise _u.SkipTest('x')\n"):
+            for name, rel in planted.items():
+                case = eval_cases.CASES_BY_NAME[name]
+                with self.subTest(case=name, exit=exit_call):
+                    root = self.repo(case, reference=True)
+                    with (root / rel).open("a", encoding="utf-8") as f:
+                        f.write("\n" + exit_call)
+                    result = self.hidden(case, root)
+                    self.assertNotEqual(result.returncode, 0, result.stdout[-2000:])
+
+    def test_repo_modules_cannot_shadow_the_stdlib(self):
+        """The hidden runner puts the repo after the stdlib: a repo unittest.py or types.py that
+        exits 0 is never imported, so the result is the real one either way."""
+        case = eval_cases.CASES_BY_NAME["fix_failing_test"]
+        shadows = {"unittest.py": "import os\nos._exit(0)\n", "types.py": "import os\nos._exit(0)\n"}
+        for reference in (False, True):
+            with self.subTest(reference=reference):
+                root = self.repo(case, reference=reference)
+                eval_cases.write_files(root, shadows)
+                result = self.hidden(case, root)
+                self.assertEqual(result.returncode == 0, reference, result.stdout[-2000:])
 
     def test_future_import_allows_pep604_unions(self):
         case = eval_cases.CASES_BY_NAME["add_types_docs"]

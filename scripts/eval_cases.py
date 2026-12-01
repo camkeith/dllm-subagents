@@ -1,9 +1,9 @@
 """Live eval cases for the fast subagent: starting repos, briefs, hidden checks and reference solutions.
 
-Importable without side effects. Every check and hidden command uses python3 and the stdlib only.
+Importable without side effects. Every check and hidden test uses python3 and the stdlib only.
 A case's hidden files are written into the workdir only after the run, so the model never sees
-them; the hidden command exits 0 when the work is correct. `reference` turns the starting repo into
-a correct solution and is used only by the offline tests.
+them; its hidden tests (run by scripts/eval_hidden_runner.py) pass when the work is correct.
+`reference` turns the starting repo into a correct solution and is used only by the offline tests.
 """
 from __future__ import annotations
 
@@ -22,12 +22,14 @@ CATEGORIES = (
 COMMON_FILES = {".gitignore": "__pycache__/\n*.pyc\n"}
 
 UNITTEST_TESTS_DIR = "python3 -m unittest discover -q -s tests -t ."
+DISCOVER_TESTS_DIR = "discover:tests"  # the hidden runner's form of UNITTEST_TESTS_DIR
 
 
 @dataclass
 class Hidden:
     files: Dict[str, str]
-    command: str
+    # Test modules or names for scripts/eval_hidden_runner.py, or "discover:DIR".
+    tests: List[str]
 
 
 @dataclass
@@ -309,7 +311,7 @@ SPEC_MODULE = Case(
     hint_files=["README.md"],
     hidden=Hidden({"eval_hidden_spec_module.py": _with_model_tests_guard(
         SPEC_HIDDEN, "test_textutil.py", "", {"textutil.py": SPEC_STUB})},
-                  "python3 -m unittest -q eval_hidden_spec_module"),
+                  ["eval_hidden_spec_module"]),
     reference={"textutil.py": SPEC_REF_MODULE, "test_textutil.py": SPEC_REF_TESTS},
 )
 
@@ -638,7 +640,7 @@ FOLLOW_PATTERN = Case(
     hint_files=["app.py", "handlers/users.py", "tests/test_users.py"],
     hidden=Hidden({"eval_hidden_follow_pattern.py": _with_model_tests_guard(
         FP_HIDDEN, "tests/test_orders.py", "", {"handlers/orders.py": FP_STUB_ORDERS})},
-                  "python3 -m unittest -q eval_hidden_follow_pattern tests.test_users"),
+                  ["eval_hidden_follow_pattern", "tests.test_users"]),
     reference={"handlers/orders.py": FP_REF_ORDERS, "app.py": FP_REF_APP,
                "tests/test_orders.py": FP_REF_TESTS},
 )
@@ -964,7 +966,7 @@ RENAME_ACROSS_FILES = Case(
     },
     hint_files=["crm/db.py"],
     hidden=Hidden({"eval_hidden_rename_across_files.py": RN_HIDDEN},
-                  "python3 eval_hidden_rename_across_files.py && " + UNITTEST_TESTS_DIR),
+                  ["eval_hidden_rename_across_files", DISCOVER_TESTS_DIR]),
     reference=dict(
         {"crm/db.py": RN_REF_DB},
         **{p: _rename for p in ("crm/profiles.py", "crm/billing.py", "crm/notifications.py",
@@ -1167,7 +1169,7 @@ WRITE_TESTS = Case(
     check="python3 -m unittest -q test_money",
     files={"money.py": MONEY},
     hint_files=["money.py"],
-    hidden=Hidden({"eval_hidden_write_tests.py": WT_HIDDEN}, "python3 eval_hidden_write_tests.py"),
+    hidden=Hidden({"eval_hidden_write_tests.py": WT_HIDDEN}, ["eval_hidden_write_tests"]),
     reference={"test_money.py": WT_REF_TESTS},
 )
 
@@ -1327,7 +1329,7 @@ FIX_FAILING_TEST = Case(
     files={"inventory.py": INVENTORY, "tests/__init__.py": "", "tests/test_inventory.py": INVENTORY_TESTS},
     hint_files=["tests/test_inventory.py"],
     hidden=Hidden({"eval_hidden_fix_failing_test.py": FF_HIDDEN},
-                  "python3 -m unittest -q eval_hidden_fix_failing_test tests.test_inventory"),
+                  ["eval_hidden_fix_failing_test", "tests.test_inventory"]),
     reference={"inventory.py": _replace_once("if self.stock.get(sku, 0) < qty:",
                                              "if self.available(sku) < qty:")},
 )
@@ -2132,7 +2134,7 @@ LARGE_FILE_EDIT = Case(
     hint_files=["tests/test_report.py"],
     hidden=Hidden({"eval_hidden_large_file_edit.py": _with_model_tests_guard(
         LF_HIDDEN, "tests/test_report.py", REPORT_TESTS, {"report.py": REPORT})},
-                  "python3 -m unittest -q eval_hidden_large_file_edit tests.test_report"),
+                  ["eval_hidden_large_file_edit", "tests.test_report"]),
     reference={"report.py": _replace_once(LF_OLD_TOP_N, LF_NEW_TOP_N),
                "tests/test_report.py": lambda text: text + LF_REF_TESTS},
 )
@@ -2485,7 +2487,7 @@ ADD_TYPES_DOCS = Case(
     files={"utils.py": UTILS, "tests/__init__.py": "", "tests/test_utils.py": UTILS_TESTS},
     hint_files=["utils.py"],
     hidden=Hidden({"eval_hidden_add_types_docs.py": TD_HIDDEN},
-                  "python3 -m unittest -q eval_hidden_add_types_docs tests.test_utils"),
+                  ["eval_hidden_add_types_docs", "tests.test_utils"]),
     reference={"utils.py": TD_REF_UTILS},
 )
 
@@ -2706,7 +2708,7 @@ DEBUG_SYMPTOM = Case(
     hint_files=[],
     hidden=Hidden({"eval_hidden_debug_symptom.py": _with_model_tests_guard(
         DS_HIDDEN, "tests/test_report.py", DS_TESTS, {"metrics/report.py": DS_REPORT})},
-                  "python3 -m unittest -q eval_hidden_debug_symptom tests.test_report"),
+                  ["eval_hidden_debug_symptom", "tests.test_report"]),
     reference={
         "metrics/report.py": _replace_once(
             "        totals = self._by_day.setdefault(day, defaultdict(int))\n"

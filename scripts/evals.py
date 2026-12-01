@@ -12,7 +12,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -22,9 +24,9 @@ from pathlib import Path
 import eval_cases
 import smoke
 from dllm.config import clamp_limits
-from dllm.shell import run_command
 from dllm.tools import redact, run_env
 
+HIDDEN_RUNNER = str(Path(__file__).resolve().parent / "eval_hidden_runner.py")
 HIDDEN_TIMEOUT = 300  # write_tests alone runs the model's tests up to 4 times, 60 s each
 OUTPUT_TAIL_CHARS = 2000
 # Hooks and fsmonitor off: after a run, .git/config is model-controlled (as in dllm.snapshot).
@@ -54,10 +56,38 @@ def changed_files(repo, env):
 
 
 def run_hidden(case, repo, env):
+    """Write the hidden files and run their tests through the hidden runner (python3 resolved on
+    env's PATH). Passes only when the runner exits 0 AND printed this run's nonce, which it does only
+    when tests ran, all passed and none was skipped. Returns (passed, output)."""
     eval_cases.write_files(repo, case.hidden.files)
-    res = run_command(case.hidden.command, str(repo), HIDDEN_TIMEOUT, env=env)
-    output = res.output + ("\n[hidden check timed out after %ds]" % HIDDEN_TIMEOUT if res.timed_out else "")
-    return res.returncode == 0 and not res.timed_out, output
+    nonce = secrets.token_hex(16)
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:  # files: no pipe to hang on
+        proc = subprocess.Popen(["python3", "-I", "-S", HIDDEN_RUNNER] + list(case.hidden.tests),
+                                cwd=str(repo), env=env, stdin=subprocess.PIPE, stdout=out, stderr=err,
+                                start_new_session=True)
+        try:
+            proc.stdin.write((nonce + "\n").encode())
+            proc.stdin.close()
+        except OSError:  # the runner already exited; its exit code and output say why
+            pass
+        timed_out = False
+        try:
+            proc.wait(HIDDEN_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+        try:  # also ends anything the tests left running in the runner's process group
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        proc.wait()
+        out.seek(0)
+        err.seek(0)
+        stdout = out.read().decode("utf-8", "replace")
+        output = err.read().decode("utf-8", "replace") + stdout.replace(nonce, "")
+    passed = proc.returncode == 0 and not timed_out and nonce in stdout
+    if timed_out:
+        output += "\n[hidden check timed out after %ds]" % HIDDEN_TIMEOUT
+    return passed, output
 
 
 def output_tail(text, known_keys):
