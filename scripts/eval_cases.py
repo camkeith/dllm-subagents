@@ -8,7 +8,9 @@ them; its hidden tests (run by scripts/eval_hidden_runner.py) pass when the work
 from __future__ import annotations
 
 import hashlib
+import os
 import re
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Union
@@ -53,8 +55,19 @@ def starting_files(case: Case) -> Dict[str, str]:
 
 
 def write_files(root, files: Dict[str, str]) -> None:
+    """Write each file under root. Raises OSError, before writing it, for a path whose file or any
+    parent below root is a symlink, so a link the model planted cannot redirect a write."""
     for rel, text in files.items():
         path = Path(root) / rel
+        current = Path(root)
+        for part in Path(rel).parts:
+            current = current / part
+            try:
+                mode = os.lstat(str(current)).st_mode
+            except FileNotFoundError:
+                break
+            if stat.S_ISLNK(mode):
+                raise OSError("refusing to write %s: %s is a symlink" % (rel, current.relative_to(root)))
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
 

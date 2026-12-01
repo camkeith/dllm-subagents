@@ -58,7 +58,13 @@ def changed_files(repo, env):
 def run_hidden(case, repo, env):
     """Write the hidden files and run their tests through the hidden runner (python3 resolved on
     env's PATH). Passes only when the runner exits 0 AND printed this run's nonce, which it does only
-    when tests ran, all passed and none was skipped. Returns (passed, output)."""
+    when tests ran, all passed and none was skipped. Fails without running anything when the repo
+    already has a top-level eval_hidden_* path (a model-made module, package or link would shadow or
+    redirect the hidden files). Returns (passed, output)."""
+    leftovers = sorted(name for name in os.listdir(str(repo)) if name.startswith("eval_hidden_"))
+    if leftovers:
+        return False, ("hidden check not run: the repo already has %s (eval_hidden_* names are reserved "
+                       "for the hidden check)" % ", ".join(leftovers))
     eval_cases.write_files(repo, case.hidden.files)
     nonce = secrets.token_hex(16)
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:  # files: no pipe to hang on

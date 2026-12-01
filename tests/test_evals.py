@@ -225,6 +225,43 @@ class CaseTests(unittest.TestCase):
                 result = self.hidden(case, root)
                 self.assertEqual(result.returncode == 0, reference, result.stdout[-2000:])
 
+    def test_leftover_hidden_paths_fail_the_check(self):
+        """A model-made eval_hidden_<case> package (which import would prefer over the hidden module)
+        or a symlink at a hidden path fails the check, and nothing is written through the link."""
+        for case in eval_cases.CASES:
+            stem = next(iter(case.hidden.files))[:-len(".py")]
+            with self.subTest(case=case.name, planted="package"):
+                root = self.repo(case, reference=True)
+                eval_cases.write_files(root, {stem + "/__init__.py": (
+                    "import unittest\n\n\nclass T(unittest.TestCase):\n"
+                    "    def test_ok(self):\n        pass\n")})
+                result = self.hidden(case, root)
+                self.assertNotEqual(result.returncode, 0, result.stdout[-2000:])
+                self.assertIn(stem, result.stdout)
+            with self.subTest(case=case.name, planted="symlink"):
+                root = self.repo(case, reference=True)
+                outside = Path(tempfile.mkdtemp(dir=self.tmp)) / "target.py"
+                outside.write_text("", encoding="utf-8")
+                os.symlink(str(outside), str(root / (stem + ".py")))
+                result = self.hidden(case, root)
+                self.assertNotEqual(result.returncode, 0, result.stdout[-2000:])
+                self.assertEqual(outside.read_text(encoding="utf-8"), "")
+
+    def test_write_files_refuses_symlinks(self):
+        root = Path(tempfile.mkdtemp(dir=self.tmp))
+        outside = Path(tempfile.mkdtemp(dir=self.tmp))
+        (outside / "f.py").write_text("old", encoding="utf-8")
+        os.symlink(str(outside / "f.py"), str(root / "link.py"))
+        os.symlink(str(outside), str(root / "pkg"))
+        for rel in ("link.py", "pkg/f.py", "pkg/new/g.py"):
+            with self.subTest(rel=rel):
+                with self.assertRaisesRegex(OSError, "symlink"):
+                    eval_cases.write_files(root, {rel: "new"})
+        self.assertEqual((outside / "f.py").read_text(encoding="utf-8"), "old")
+        self.assertEqual(sorted(os.listdir(str(outside))), ["f.py"])
+        eval_cases.write_files(root, {"real/dir/h.py": "ok"})  # plain paths still work
+        self.assertEqual((root / "real" / "dir" / "h.py").read_text(encoding="utf-8"), "ok")
+
     def test_future_import_allows_pep604_unions(self):
         case = eval_cases.CASES_BY_NAME["add_types_docs"]
         root = self.repo(case, reference=True)
