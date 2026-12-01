@@ -14,7 +14,7 @@ import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, List, Optional, Sequence
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from .config import Limits
 from .llm import DeadlineReached, LLMError
@@ -25,6 +25,8 @@ from .tools import redact as _redact
 
 TOOL_RESULT_MAX_CHARS = 30_000
 MUTATING_TOOLS = ("edit", "write")  # a failed call to one of these blocks a finish in the same response
+KNOWN_TOOLS = frozenset(t["function"]["name"] for t in TOOL_SCHEMAS)
+UNRESOLVED_NOTE = "\n\n[harness] These edits or writes failed and were not redone: %s"
 CHECK_TAIL_CHARS = 4_000
 
 FORMAT_ERROR_MESSAGE = (
@@ -64,6 +66,11 @@ class _Stop(Exception):
         self.limit = limit
         self.error = error
         self.check_cut = check_cut  # the run's time limit cut the check short: not a check failure
+
+
+def _path_key(path) -> str:
+    """A tool call's path argument, normalized so 'a.py' and './a.py' match."""
+    return os.path.normpath(path) if isinstance(path, str) and path else "(no path)"
 
 
 def _label(name: str, args: dict, scrub: Callable[[str], str]) -> str:
@@ -111,6 +118,7 @@ class Agent:
         self.check: Optional[CheckResult] = None
         self.summary = ""
         self._format_errors = 0
+        self._failed_paths: Dict[str, None] = {}  # edit/write paths whose last attempt failed
         self._start = 0.0
         self._status = "running"
 
@@ -208,7 +216,7 @@ class Agent:
         bad_format = False
         pending_stop: Optional[_Stop] = None
         finished = False
-        failed = False  # an earlier edit or write in this response failed
+        failed = set()  # this response's failed edits or writes (paths) and unknown tools, not yet redone
         skip_message = "This call was not run: finish was already called in this response."
         for i, call in enumerate(calls):
             if finished:
@@ -228,7 +236,8 @@ class Agent:
                     raise ValueError("expected a JSON object")
             except ValueError as exc:
                 bad_format = True
-                failed = failed or call.name in MUTATING_TOOLS
+                if call.name in MUTATING_TOOLS:
+                    failed.add("(malformed %s call %d)" % (call.name, i))
                 self._progress("%s: invalid arguments" % call.name)
                 self._tool_message(call.id, "Error: invalid JSON arguments: %s" % exc)
                 continue
@@ -237,14 +246,24 @@ class Agent:
                 # Finishing on top of a failed edit would report work that did not happen.
                 finished = True
                 skip_message = "This call was not run: it came after a finish that was refused."
-                self._tool_message(call.id, "This finish was not run: an earlier edit or write in this "
-                                   "response failed. Read its error, fix it, then call finish again.")
+                self._tool_message(call.id, "This finish was not run: an earlier edit, write or unknown "
+                                   "tool call in this response failed. Read its error, fix it, then "
+                                   "call finish again.")
             elif call.name == "finish":
                 finished = True
                 pending_stop = self._handle_finish(call.id, args)
             else:
-                output = self._run_tool(call.name, args)
-                failed = failed or (call.name in MUTATING_TOOLS and output.startswith("Error:"))
+                output, ok = self._run_tool(call.name, args)
+                if call.name in MUTATING_TOOLS:
+                    path = _path_key(args.get("path"))
+                    if ok:
+                        failed.discard(path)
+                        self._failed_paths.pop(path, None)
+                    else:
+                        failed.add(path)
+                        self._failed_paths[path] = None
+                elif call.name not in KNOWN_TOOLS:
+                    failed.add("(unknown tool %s)" % call.name)  # maybe a misnamed edit
                 self._tool_message(call.id, output)
         if pending_stop is not None:
             raise pending_stop
@@ -253,16 +272,17 @@ class Agent:
         else:
             self._format_errors = 0
 
-    def _run_tool(self, name: str, args: dict) -> str:
+    def _run_tool(self, name: str, args: dict) -> Tuple[str, bool]:
+        """The tool's output for the model, and whether the call succeeded."""
         ctx = self.ctx
         if name == "bash":
             ctx = dataclasses.replace(ctx, bash_max_timeout=self._timeout(ctx.bash_max_timeout))
         try:
-            return run_tool(name, args, ctx)
+            return run_tool(name, args, ctx), True
         except ToolError as exc:
-            return "Error: %s" % exc
+            return "Error: %s" % exc, False
         except Exception as exc:  # unexpected tool failure is reported to the model, not fatal
-            return "Error: %s: %s" % (type(exc).__name__, exc)
+            return "Error: %s: %s" % (type(exc).__name__, exc), False
 
     def _format_error(self, user_message: str) -> None:
         self.messages.append({"role": "user", "content": user_message})
@@ -334,9 +354,13 @@ class Agent:
             status = "check_failed"
         self._status = status
         self._save()
+        summary = self.summary
+        if summary and self._failed_paths:
+            # The summary is the model's word; say which of its edits never landed.
+            summary += UNRESOLVED_NOTE % ", ".join(self._scrub(p) for p in self._failed_paths)
         return AgentResult(
             status=status,
-            summary=self.summary,
+            summary=summary,
             limit=stop.limit,
             error=stop.error,
             check=self.check,

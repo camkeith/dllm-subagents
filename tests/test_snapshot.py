@@ -166,6 +166,41 @@ class SnapshotTests(unittest.TestCase):
             diff_trees(repo, snapshot_tree(repo), "1" * 40)
         self.assertIn("git diff-tree failed", str(cm.exception))
 
+    def _plant_filters(self, repo, name="up"):
+        """A model-written filter driver: it uppercases content and leaves a marker when run."""
+        marker = Path(self.tmp) / ("ran-" + name.replace("=", "_").replace(".", "_"))
+        script = Path(self.tmp) / ("filter-%s.sh" % len(name))
+        script.write_text("#!/bin/sh\ntouch '%s'\ntr a-z A-Z\n" % marker)
+        script.chmod(script.stat().st_mode | stat.S_IXUSR)
+        for var in ("clean", "smudge"):
+            run_git(repo, "config", "filter.%s.%s" % (name, var), str(script))
+        run_git(repo, "config", "filter.%s.required" % name, "true")
+        (repo / ".gitattributes").write_text("*.txt filter=%s\n" % name)
+        return marker
+
+    def test_snapshot_and_undo_never_run_repo_filters(self):
+        repo = make_repo(self.tmp)
+        before = snapshot_tree(repo)
+        markers = [self._plant_filters(repo, n) for n in ("up", "a=b.c")]
+        (repo / ".gitattributes").write_text("f1.txt filter=up\nf2.txt filter=a=b.c\n")
+        (repo / "f1.txt").write_text("hello\n")
+        (repo / "f2.txt").write_text("world\n")
+        after = snapshot_tree(repo)
+        self.assertEqual(run_git(repo, "cat-file", "-p", after + ":f1.txt"), b"hello\n")  # stored unfiltered
+        self.assertEqual(run_git(repo, "cat-file", "-p", after + ":f2.txt"), b"world\n")
+        diff_trees(repo, before, after)
+        undo(repo, before, after)
+        self.assertFalse((repo / "f1.txt").exists())
+        for marker in markers:
+            self.assertFalse(marker.exists(), "a repo filter ran: %s" % marker.name)
+
+    def test_git_env_drops_secret_looking_variables(self):
+        with mock.patch.dict(os.environ, {"GH_TOKEN": "ghp_" + "x" * 36, "MY_SERVICE_PASSWORD": "p" * 12}):
+            _, env = snap._command(["status"], None)
+        self.assertNotIn("GH_TOKEN", env)
+        self.assertNotIn("MY_SERVICE_PASSWORD", env)
+        self.assertIn("PATH", env)
+
     def test_undo_restores_exactly(self):
         repo = make_repo(self.tmp)
         (repo / "u.txt").write_text("u\n")
@@ -555,7 +590,8 @@ class SnapshotTests(unittest.TestCase):
         real = subprocess.run
 
         def spy(*args, **kwargs):
-            seen.append(kwargs)
+            if "config" not in args[0]:  # skip the filter-driver lookup each _git makes first
+                seen.append(kwargs)
             return real(*args, **kwargs)
 
         with mock.patch.object(subprocess, "run", spy):

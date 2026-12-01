@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Dict, FrozenSet, Iterable, List, Optional, Sequence, Tuple
 
 from .tools import redact as _redact
-from .tools import scrub_edge
+from .tools import run_env, scrub_edge
 
 _TIMEOUT = 60
 _TRUNC_NOTE = "\n... [diff truncated]\n"
@@ -53,15 +53,59 @@ class FileChange:
     removed: int
 
 
-def _command(args: List[str], env: Optional[Dict[str, str]]) -> Tuple[List[str], Dict[str, str]]:
+def _base_env() -> Dict[str, str]:
+    """The server's environment as the subagent's bash gets it (provider keys and secret-looking
+    variables removed), without variables that would redirect or reconfigure git."""
+    return {
+        k: v
+        for k, v in run_env(_secret_env).items()
+        if k not in _SCRUB_ENV and not k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
+    }
+
+
+def _filter_overrides(repo: Path, base: Dict[str, str]) -> Dict[str, str]:
+    """Environment config that blanks every filter driver git's config defines.
+
+    The subagent can write .git/config and .gitattributes, so a clean, smudge or process command
+    it defines would otherwise run inside snapshot and undo (git add and git apply run filters).
+    Git skips an empty filter command; required is turned off so skipping is not an error. The
+    overrides go in GIT_CONFIG_KEY_n/VALUE_n because a driver name may contain '=', which -c
+    cannot express.
+    """
+    try:
+        proc = subprocess.run(
+            ["git", "config", "-z", "--name-only", "--get-regexp", r"^filter\."], cwd=str(repo),
+            env=base, capture_output=True, stdin=subprocess.DEVNULL, timeout=_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        raise SnapshotError("git config timed out after %d s" % _TIMEOUT)
+    except OSError as exc:
+        raise SnapshotError("could not run git: %s" % exc)
+    if proc.returncode not in (0, 1):  # 1: no filter configured
+        raise SnapshotError("git config failed: %s" % proc.stderr.decode("utf-8", "replace").strip())
+    keys = proc.stdout.decode("utf-8", "surrogateescape").split("\0")
+    names = sorted({k[len("filter."):k.rindex(".")] for k in keys if k.count(".") >= 2})
+    pairs = []
+    for name in names:
+        pairs += [("filter.%s.%s" % (name, var), "") for var in ("clean", "smudge", "process")]
+        pairs.append(("filter.%s.required" % name, "false"))
+    if not pairs:
+        return {}
+    out = {"GIT_CONFIG_COUNT": str(len(pairs))}
+    for i, (key, value) in enumerate(pairs):
+        out["GIT_CONFIG_KEY_%d" % i] = key
+        out["GIT_CONFIG_VALUE_%d" % i] = value
+    return out
+
+
+def _command(
+    args: List[str], env: Optional[Dict[str, str]], repo: Optional[Path] = None
+) -> Tuple[List[str], Dict[str, str]]:
     cmd = ["git", "-c", "core.quotepath=false", "-c", "core.hooksPath=/dev/null",
            "-c", "core.fsmonitor=false"] + list(args)
-    full_env = {
-        k: v
-        for k, v in os.environ.items()
-        if k not in _SCRUB_ENV and k not in _secret_env
-        and not k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
-    }
+    full_env = _base_env()
+    if repo is not None:
+        full_env.update(_filter_overrides(repo, full_env))
     full_env["GIT_OPTIONAL_LOCKS"] = "0"
     if env:
         full_env.update(env)
@@ -88,7 +132,7 @@ def _git(
     input: Optional[bytes] = None,
     ok_codes: Sequence[int] = (0,),
 ) -> bytes:
-    cmd, full_env = _command(args, env)
+    cmd, full_env = _command(args, env, repo)
     stdin = {"input": input} if input is not None else {"stdin": subprocess.DEVNULL}
     try:
         proc = subprocess.run(
@@ -109,7 +153,7 @@ def _git_head(repo: Path, args: List[str], max_chars: int) -> Tuple[str, bool]:
 
     Reads incrementally and stops git once past the limit, so a huge patch is never read whole.
     """
-    cmd, full_env = _command(args, None)
+    cmd, full_env = _command(args, None, repo)
     with tempfile.TemporaryFile() as err:  # a file, so a chatty stderr cannot block git
         try:
             proc = subprocess.Popen(cmd, cwd=str(repo), env=full_env, stdin=subprocess.DEVNULL,

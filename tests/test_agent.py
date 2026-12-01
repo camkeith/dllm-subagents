@@ -384,7 +384,9 @@ class AgentTest(unittest.TestCase):
                             ("write", {"path": "b.txt", "content": "x"}))
         agent = self.agent([c, finish("fixed it")])
         res = agent.run("task")
-        self.assertEqual((res.status, res.summary, res.steps), ("done", "fixed it", 2))
+        self.assertEqual((res.status, res.steps), ("done", 2))
+        self.assertTrue(res.summary.startswith("fixed it"))
+        self.assertIn("not redone: missing.py", res.summary)  # the model never redid the failed edit
         self.assertFalse((self.workdir / "b.txt").exists())  # calls after a refused finish still skip
         msgs = [m["content"] for m in self.client.calls[1] if m["role"] == "tool"]
         self.assertTrue(msgs[0].startswith("Error:"))
@@ -402,6 +404,40 @@ class AgentTest(unittest.TestCase):
         c = tool_completion(("read", "{not json"), ("finish", {"summary": "s"}))
         res = self.agent([c]).run("task")
         self.assertEqual((res.status, res.steps), ("done", 1))
+
+    def test_failed_edit_retried_in_same_response_does_not_block_finish(self):
+        (self.workdir / "a.txt").write_text("one\n")
+        c = tool_completion(("edit", {"path": "a.txt", "edits": [{"old_text": "nope", "new_text": "x"}]}),
+                            ("edit", {"path": "./a.txt", "edits": [{"old_text": "one", "new_text": "two"}]}),
+                            ("finish", {"summary": "s"}))
+        res = self.agent([c]).run("task")
+        self.assertEqual((res.status, res.steps, res.summary), ("done", 1, "s"))
+        self.assertEqual((self.workdir / "a.txt").read_text(), "two\n")
+
+    def test_finish_after_unknown_tool_in_same_response_not_run(self):
+        c = tool_completion(("str_replace", {"path": "a.txt"}), ("finish", {"summary": "s"}))
+        res = self.agent([c, finish("ok")]).run("task")
+        self.assertEqual((res.status, res.steps), ("done", 2))
+
+    def test_successful_write_to_path_starting_with_error_does_not_block_finish(self):
+        (self.workdir / "Error: log.txt").write_text("x\n")  # a successful edit echoes the path first
+        c = tool_completion(("edit", {"path": "Error: log.txt", "edits": [{"old_text": "x", "new_text": "y"}]}),
+                            ("finish", {"summary": "s"}))
+        res = self.agent([c, finish("again")]).run("task")
+        self.assertEqual((res.status, res.steps), ("done", 1))
+
+    def test_summary_notes_failed_edit_never_redone(self):
+        bad = ("edit", {"path": "x.py", "edits": [{"old_text": "a", "new_text": "b"}]})
+        res = self.agent([tool_completion(bad), finish("changed x.py")]).run("task")
+        self.assertEqual(res.status, "done")
+        self.assertIn("changed x.py", res.summary)
+        self.assertIn("x.py", res.summary.split("changed x.py", 1)[1])  # the harness note names it
+        self.assertIn("failed and were not redone", res.summary)
+
+    def test_summary_has_no_note_when_failed_edit_was_redone(self):
+        bad = ("edit", {"path": "x.py", "edits": [{"old_text": "a", "new_text": "b"}]})
+        res = self.agent([tool_completion(bad), write("x.py", "b"), finish("made x.py")]).run("task")
+        self.assertEqual(res.summary, "made x.py")
 
     def test_finish_after_failed_read_still_runs(self):
         # Only a failed edit or write means the summary could claim work that did not happen.
