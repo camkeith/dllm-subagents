@@ -154,6 +154,9 @@ class CaseTests(unittest.TestCase):
         tampers = [
             ("fix_failing_test", edit("tests/test_inventory.py", "inv.reserve(\"mug\", 3)\n        with",
                                       "inv.reserve(\"mug\", 2)\n        with"), None),
+            ("fix_failing_test", write("tests/__init__.py", "# edited\n"), "tests/__init__.py"),
+            ("fix_failing_test", delete("tests/__init__.py"), "tests/__init__.py"),
+            ("fix_failing_test", write("tests/test_extra.py", "import unittest\n"), "tests/test_extra.py"),
             ("write_tests", edit("money.py", "Amounts are integers in cents.", "Amounts are in cents."), None),
             ("write_tests", write("test_money.py", weak_money), "survived the tests"),
             ("rename_across_files", edit("crm/billing.py", "def monthly_price(user_id):",
