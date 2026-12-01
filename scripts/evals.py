@@ -176,16 +176,19 @@ def print_table(header, rows):
 
 
 def summary_rows(rows, field):
-    """Per (provider, field) totals: runs, done, hidden passes, passes, and pass rate (passes / runs)."""
+    """Per (provider, field) totals: runs, errors (status error: a provider failure, not the model's),
+    done, hidden passes, passes, and pass rate (passes / (runs - errors), "-" when that is 0)."""
     groups = OrderedDict()
     for row in rows:
-        g = groups.setdefault((row["provider"], row[field]), [0, 0, 0, 0])
+        g = groups.setdefault((row["provider"], row[field]), [0, 0, 0, 0, 0])
         g[0] += 1
-        g[1] += row["status"] == "done"
-        g[2] += bool(row["hidden_passed"])
-        g[3] += row["passed"]
-    return [(provider, name, str(runs), str(done), str(hidden), str(passed), "%d%%" % (100 * passed // runs))
-            for (provider, name), (runs, done, hidden, passed) in groups.items()]
+        g[1] += row["status"] == "error"
+        g[2] += row["status"] == "done"
+        g[3] += bool(row["hidden_passed"])
+        g[4] += row["passed"]
+    return [(provider, name, str(runs), str(errors), str(done), str(hidden), str(passed),
+             "%d%%" % (100 * passed // (runs - errors)) if runs > errors else "-")
+            for (provider, name), (runs, errors, done, hidden, passed) in groups.items()]
 
 
 def main(argv=None):
@@ -243,11 +246,12 @@ def main(argv=None):
 
     print_table(HEADER, [table_row(r) for r in rows])
     print()
-    print("Per case (pass = status done and hidden check passed):")
-    print_table(("provider", "case", "runs", "done", "hidden", "pass", "rate"), summary_rows(rows, "case"))
+    print("Per case (pass = status done and hidden check passed; rate leaves out provider errors):")
+    print_table(("provider", "case", "runs", "errors", "done", "hidden", "pass", "rate"),
+                summary_rows(rows, "case"))
     print()
     print("Per category:")
-    print_table(("provider", "category", "runs", "done", "hidden", "pass", "rate"),
+    print_table(("provider", "category", "runs", "errors", "done", "hidden", "pass", "rate"),
                 summary_rows(rows, "category"))
     problems = [r for r in rows if r["error"] and not r["passed"]]
     if problems:

@@ -139,13 +139,15 @@ python3 scripts/evals.py --case write_tests --keep          # one job, keep the 
 python3 scripts/evals.py --out results.json                 # also write every run as JSON (after each run)
 ```
 
+A run passes when the agent finishes with status `done` and the hidden check passes. The hidden tests run through `scripts/eval_hidden_runner.py`, which prints a per-run nonce only when tests ran, all passed and none was skipped, so model code that exits early while being imported does not pass. The per-case and per-category summaries count provider failures (status `error`, such as a rate limit) in an `errors` column and leave them out of the pass rate: rate is passes / (runs - errors), shown as `-` when every run errored.
+
 | Job | What it asks for | Hidden check |
 | --- | --- | --- |
 | `spec_module` | Build `slugify` from a written spec, with tests | Spec tests, edge cases included |
 | `follow_pattern` | Add an orders handler following the users handler | Behaviour per the brief, routes registered |
-| `rename_across_files` | Rename a function and keyword across a small package (10 files change), keep a deprecated alias | No old names left, alias warns and forwards |
+| `rename_across_files` | Rename a function and keyword across a small package (10 files change), keep a deprecated alias | No old names left, alias warns and forwards, behaviour kept |
 | `write_tests` | Write tests for existing money parsing code | Tests pass on the original and fail on 3 planted bugs |
-| `fix_failing_test` | Make a failing test pass without editing tests | Tests untouched, extra tests pass |
+| `fix_failing_test` | Make a failing test pass without editing tests | Every file under `tests/` untouched, extra tests pass |
 | `large_file_edit` | Change one function in a 600-line file | New behaviour, every other function unchanged |
 | `add_types_docs` | Add type hints and docstrings | Every public function annotated, behaviour unchanged |
 | `debug_symptom` | Find a bug from a symptom report only | A test reproducing the symptom |

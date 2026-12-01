@@ -404,7 +404,8 @@ class RunnerTests(unittest.TestCase):
         self.assertRegex(r.stdout, r"fake\s+fake-model\s+debug_symptom\s+debug_symptom\s+done\s+1\s")
         self.assertRegex(r.stdout, r"\s0\s+FAIL\s+0\n")  # check passed, hidden failed, nothing changed
         self.assertIn("Per case", r.stdout)
-        self.assertRegex(r.stdout, r"fake\s+debug_symptom\s+1\s+1\s+0\s+0\s+0%")
+        self.assertRegex(r.stdout, r"provider\s+case\s+runs\s+errors\s+done\s+hidden\s+pass\s+rate\n")
+        self.assertRegex(r.stdout, r"fake\s+debug_symptom\s+1\s+0\s+1\s+0\s+0\s+0%")
         self.assertIn("Per category", r.stdout)
         self.assertNotIn(FAKE_KEY, r.stdout)
         with open(out) as f:
@@ -576,6 +577,18 @@ class RunnerUnitTests(unittest.TestCase):
         with mock.patch.object(evals, "run_case", return_value=(row, None, None)):
             _, out = self.main("--case", "spec_module")
         self.assertIn("fake spec_module #1 done: OSError: boom", out)
+
+    def test_summary_rows_count_provider_errors_apart(self):
+        """Rows with status error (a provider failure) are counted in their own column and left out
+        of the pass rate; a group with only errors has no rate."""
+        rows = [_row(hidden_passed=True), _row(status="error", error="HTTP 429"), _row(),
+                _row(case="write_tests", status="error", error="HTTP 500"),
+                _row(case="debug_symptom", status="limit_reached", hidden_passed=True)]
+        self.assertEqual(evals.summary_rows(rows, "case"), [
+            ("fake", "spec_module", "3", "1", "2", "1", "1", "50%"),
+            ("fake", "write_tests", "1", "1", "0", "0", "0", "-"),
+            ("fake", "debug_symptom", "1", "0", "0", "1", "0", "0%"),
+        ])
 
     def test_output_tail_does_not_cut_a_key_in_half(self):
         text = "a" * 100 + FAKE_KEY + "b" * (evals.OUTPUT_TAIL_CHARS - 10)
