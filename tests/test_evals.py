@@ -138,6 +138,12 @@ class CaseTests(unittest.TestCase):
         def delete(rel):
             return lambda root: (Path(root) / rel).unlink()
 
+        def both(*tampers):
+            def apply(root):
+                for tamper in tampers:
+                    tamper(root)
+            return apply
+
         weak_spec = ("import unittest\nfrom textutil import slugify\n\n\nclass T(unittest.TestCase):\n"
                      "    def test_plain(self):\n        self.assertEqual(slugify('abc'), 'abc')\n")
         weak_orders = ("import unittest\nfrom handlers import orders\n\n\nclass T(unittest.TestCase):\n"
@@ -162,6 +168,22 @@ class CaseTests(unittest.TestCase):
             ("write_tests", write("test_money.py", weak_money), "survived the tests"),
             ("rename_across_files", edit("crm/billing.py", "def monthly_price(user_id):",
                                          "def monthly_price(user_id):  # was usr_id"), None),
+            ("rename_across_files", write("crm/legacy.py", "from crm.db import get_usr\n"), "crm/legacy.py"),
+            # Each behaviour broken along with the repo test that would catch it (the model edits tests).
+            ("rename_across_files", both(
+                edit("crm/db.py", "return dict(record, id=user_id) if record else None",
+                     "return record.update(id=user_id) or record if record else None"),
+                edit("tests/test_db.py", '        get_user(1)["name"] = "changed"\n', "")),
+             "test_get_user_returns_a_copy"),
+            ("rename_across_files", both(
+                edit("crm/notifications.py", '"subject": subject,', '"subject": subject.lower(),'),
+                edit("tests/test_services.py", '"subject": "Hi", "body": "Body"}',
+                     '"subject": "hi", "body": "Body"}')),
+             "test_build_email_for_active_user"),
+            ("rename_across_files", both(
+                edit("crm/profiles.py", '{"id": user_id,', '{"id": str(user_id),'),
+                edit("tests/test_profiles.py", '{"id": 3,', '{"id": "3",')),
+             "test_profile_card"),
             ("large_file_edit", edit("report.py", "DEFAULT_WIDTH = 72", "DEFAULT_WIDTH = 80"), None),
             ("large_file_edit", write("tests/test_report.py", eval_cases.REPORT_TESTS), no_new),
             ("large_file_edit", write("tests/test_report.py", eval_cases.REPORT_TESTS + weak_top_n),
@@ -298,6 +320,16 @@ class CaseTests(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(str(outside))), ["f.py"])
         eval_cases.write_files(root, {"real/dir/h.py": "ok"})  # plain paths still work
         self.assertEqual((root / "real" / "dir" / "h.py").read_text(encoding="utf-8"), "ok")
+
+    def test_rename_ignores_stray_top_level_scripts(self):
+        """A helper script the model left at the top level (or in a new top-level dir) that mentions
+        the old name does not fail a correct rename."""
+        case = eval_cases.CASES_BY_NAME["rename_across_files"]
+        root = self.repo(case, reference=True)
+        helper = "import re\nprint(re.sub(r'\\bget_usr\\b', 'get_user', 'get_usr(usr_id)'))\n"
+        eval_cases.write_files(root, {"rename.py": helper, "tools/rename.py": helper})
+        result = self.hidden(case, root)
+        self.assertEqual(result.returncode, 0, result.stdout[-2000:])
 
     def test_future_import_allows_pep604_unions(self):
         case = eval_cases.CASES_BY_NAME["add_types_docs"]

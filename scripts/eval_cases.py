@@ -858,6 +858,21 @@ After the change, that alias function in crm/db.py must be the only place in any
 
 Done means the check command passes."""
 
+RN_FILES = {
+    "crm/__init__.py": "",
+    "crm/db.py": RN_DB,
+    "crm/profiles.py": RN_PROFILES,
+    "crm/billing.py": RN_BILLING,
+    "crm/notifications.py": RN_NOTIFICATIONS,
+    "crm/reports.py": RN_REPORTS,
+    "crm/api.py": RN_API,
+    "tests/__init__.py": "",
+    "tests/test_db.py": RN_TEST_DB,
+    "tests/test_profiles.py": RN_TEST_PROFILES,
+    "tests/test_billing.py": RN_TEST_BILLING,
+    "tests/test_services.py": RN_TEST_SERVICES,
+}
+
 RN_HIDDEN = r'''import ast
 import inspect
 import os
@@ -867,6 +882,19 @@ import warnings
 
 ALIAS_FILE = os.path.join("crm", "db.py")
 OLD_NAMES = re.compile(r"\b(get_usr|usr_id)\b")
+STARTING_PY = @STARTING_PY@
+# Scanned: the starting .py files plus any .py file under their top-level directories. New
+# top-level scripts (a helper the model used to do the rename) are not part of the code.
+PACKAGE_DIRS = sorted({p.split("/")[0] for p in STARTING_PY if "/" in p})
+
+
+def scanned_files():
+    paths = {os.path.normpath(p) for p in STARTING_PY if os.path.isfile(p)}
+    for top in PACKAGE_DIRS:
+        for dirpath, dirnames, filenames in os.walk(top):
+            dirnames[:] = [d for d in dirnames if d != "__pycache__"]
+            paths.update(os.path.normpath(os.path.join(dirpath, n)) for n in filenames if n.endswith(".py"))
+    return sorted(paths)
 
 
 def alias_lines(source):
@@ -887,18 +915,13 @@ def alias_lines(source):
 class RenameHidden(unittest.TestCase):
     def test_no_old_names_outside_alias(self):
         hits = []
-        for dirpath, dirnames, filenames in os.walk("."):
-            dirnames[:] = [d for d in dirnames if d not in (".git", "__pycache__")]
-            for name in filenames:
-                if not name.endswith(".py") or name.startswith("eval_hidden_"):
-                    continue
-                path = os.path.normpath(os.path.join(dirpath, name))
-                with open(path, encoding="utf-8") as f:
-                    source = f.read()
-                skip = alias_lines(source) if path == ALIAS_FILE else set()
-                for number, line in enumerate(source.splitlines(), 1):
-                    if number not in skip and OLD_NAMES.search(line):
-                        hits.append("%s:%d: %s" % (path, number, line.strip()))
+        for path in scanned_files():
+            with open(path, encoding="utf-8") as f:
+                source = f.read()
+            skip = alias_lines(source) if path == ALIAS_FILE else set()
+            for number, line in enumerate(source.splitlines(), 1):
+                if number not in skip and OLD_NAMES.search(line):
+                    hits.append("%s:%d: %s" % (path, number, line.strip()))
         self.assertEqual(hits, [])
 
     def test_get_user_does_not_warn(self):
@@ -909,6 +932,13 @@ class RenameHidden(unittest.TestCase):
             self.assertEqual(get_user(user_id=1)["name"], "Ada Lovelace")
             self.assertIsNone(get_user(99))
         self.assertEqual([w for w in caught if issubclass(w.category, DeprecationWarning)], [])
+
+    def test_get_user_returns_a_copy(self):
+        from crm.db import get_user
+        self.assertEqual(get_user(1), {"name": "Ada Lovelace", "email": "ada@example.com", "plan": "pro",
+                                       "active": True, "id": 1})
+        get_user(1)["name"] = "changed"
+        self.assertEqual(get_user(1)["name"], "Ada Lovelace")
 
     def test_alias_warns_and_forwards(self):
         from crm.db import get_user, get_usr
@@ -928,6 +958,19 @@ class RenameHidden(unittest.TestCase):
         self.assertIsNone(notifications.build_email(user_id=3, subject="s", body="b"))
         self.assertEqual(api.handle_get_user(user_id=1)[0], 200)
 
+    def test_build_email_for_active_user(self):
+        from crm import notifications
+        self.assertEqual(notifications.build_email(user_id=2, subject="Hi", body="Body"),
+                         {"to": "grace@example.com", "subject": "Hi", "body": "Body"})
+
+    def test_profile_card(self):
+        from crm import profiles
+        self.assertEqual(profiles.profile_card(user_id=2),
+                         {"id": 2, "title": "Grace Hopper", "plan": "FREE", "status": "active"})
+        self.assertEqual(profiles.profile_card(3),
+                         {"id": 3, "title": "Alan Turing", "plan": "PRO", "status": "inactive"})
+        self.assertIsNone(profiles.profile_card(42))
+
     def test_behaviour_kept(self):
         from crm import api, reports
         self.assertEqual(reports.active_count(), 2)
@@ -937,7 +980,7 @@ class RenameHidden(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-'''
+'''.replace("@STARTING_PY@", repr(sorted(p for p in RN_FILES if p.endswith(".py"))))
 
 RN_REF_DB = r'''"""Tiny in-memory user table."""
 import warnings
@@ -975,20 +1018,7 @@ RENAME_ACROSS_FILES = Case(
     category="rename_across_files",
     task=RN_TASK,
     check=UNITTEST_TESTS_DIR,
-    files={
-        "crm/__init__.py": "",
-        "crm/db.py": RN_DB,
-        "crm/profiles.py": RN_PROFILES,
-        "crm/billing.py": RN_BILLING,
-        "crm/notifications.py": RN_NOTIFICATIONS,
-        "crm/reports.py": RN_REPORTS,
-        "crm/api.py": RN_API,
-        "tests/__init__.py": "",
-        "tests/test_db.py": RN_TEST_DB,
-        "tests/test_profiles.py": RN_TEST_PROFILES,
-        "tests/test_billing.py": RN_TEST_BILLING,
-        "tests/test_services.py": RN_TEST_SERVICES,
-    },
+    files=RN_FILES,
     hint_files=["crm/db.py"],
     hidden=Hidden({"eval_hidden_rename_across_files.py": RN_HIDDEN},
                   ["eval_hidden_rename_across_files", DISCOVER_TESTS_DIR]),
