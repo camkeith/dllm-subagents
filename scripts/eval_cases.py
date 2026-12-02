@@ -1377,7 +1377,7 @@ def tests_dir_files():
         for name in dirnames:
             if os.path.islink(os.path.join(dirpath, name)):
                 found[os.path.join(dirpath, name).replace(os.sep, "/")] = "symlink"
-        dirnames[:] = [d for d in dirnames if d != "__pycache__"]
+        dirnames[:] = [d for d in dirnames if d not in ("__pycache__", ".pytest_cache")]
         for name in filenames:
             path = os.path.join(dirpath, name).replace(os.sep, "/")
             with open(path, "rb") as f:

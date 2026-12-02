@@ -412,6 +412,14 @@ class CaseTests(unittest.TestCase):
                 result = self.hidden(case, root)
                 self.assertEqual(result.returncode, 0, result.stdout[-3000:])
 
+    def test_fix_failing_test_ignores_pytest_cache(self):
+        """Running pytest from inside tests/ leaves tests/.pytest_cache; a correct fix still passes."""
+        case = eval_cases.CASES_BY_NAME["fix_failing_test"]
+        root = self.repo(case, reference=True)
+        eval_cases.write_files(root, {"tests/.pytest_cache/v/cache/lastfailed": "{}\n"})
+        result = self.hidden(case, root)
+        self.assertEqual(result.returncode, 0, result.stdout[-2000:])
+
     def test_repo_copies_keep_symlinks(self):
         """The hidden checks copy the repo to run the model's tests; a symlink loop the model left
         must be copied as a link, not followed."""
