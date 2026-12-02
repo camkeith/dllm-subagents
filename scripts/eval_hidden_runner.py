@@ -9,24 +9,33 @@ NAME is a hidden module (loaded from the module object the runner made, never th
 sys.modules), a repo test module or test name (as for `python3 -m unittest NAME`), or discover:DIR
 for `python3 -m unittest discover -s DIR -t .`.
 
-The runner writes the nonce to its stdout only when its own result class counted a success for every
-test it loaded (at least one) and for every expected hidden test id, with no failure, error or
-skip, and no function, method, class or
-other descriptor in unittest's modules, their classes or that result class was changed during the
-run. So model code that exits with status 0, raises SkipTest, or patches unittest's classes or
-module functions while being imported does not pass; plain data such as `TestCase.maxDiff = None`
-is not compared. Model code still runs in this process, so this stops simple tricks, not a
-determined forger. Run with -I and the repo is appended to the end of sys.path, so a repo file
-named like a stdlib module (unittest.py, types.py) cannot shadow the stdlib; -S leaves
-site-packages out, so an installed package named like a repo module (tests, utils) cannot shadow
-the repo either; a fresh pycache_prefix means no __pycache__ the model left in the repo is read;
-and a path hook makes every directory under the repo import from .py source only, so neither a
-.pyc outside __pycache__ (which imports with no source next to it) nor an extension module stands
-in for a module, also through a symlinked directory.
 Its first action is to cap the size of any file it writes at FILE_LIMIT; next it duplicates its
-stdout descriptor, and on a pass it writes the nonce there and leaves with os._exit(0), so model code
-that redirects sys.stdout or prints from an exit handler can neither hide nor bury the nonce. Test
-output goes to stderr.
+stdout descriptor. It writes the nonce to that descriptor, then leaves with os._exit(0) (so no exit
+handler the model registered runs after it), only when all of these hold:
+
+- its own result class counted a success for every expected hidden test id and for every test it
+  loaded (at least one), with no failure, error or skip. A skip anywhere in the graded suite fails
+  the case, in a test the model wrote too: that is deliberate, since raising SkipTest from model
+  code is an easy way to fake a pass;
+- the suite was built from objects bound before any model code ran: the hidden modules it made,
+  the stdlib TestSuite class, its loader, and its checker with every builtin the checker uses;
+- no function, class or other descriptor in unittest's modules and classes, in builtins, in its
+  result class or in the hidden test classes was replaced, added or removed, and no function there
+  got another __code__, __defaults__ or __kwdefaults__. Plain data such as
+  `TestCase.maxDiff = None` is not compared.
+
+It is started with -I and the repo appended to the end of sys.path, so a repo file named like a
+stdlib module (unittest.py, types.py) cannot shadow the stdlib; with -S, so an installed package
+named like a repo module (tests, utils) cannot shadow the repo either; with a fresh pycache_prefix,
+so no __pycache__ the model left in the repo is read; and it puts a path hook first that makes
+every directory under the repo import from .py source only, so neither a .pyc outside __pycache__
+(which imports with no source next to it) nor an extension module stands in for a module, also
+through a symlinked directory. The harness starts it with its own interpreter, not a python3 from
+PATH. Test output goes to stderr.
+
+This stops accidental and naive passes, not model code written to beat the runner: that code runs
+in this process and can, for example, read the nonce from the runner's frames. Real isolation
+would stop it.
 """
 import builtins
 import importlib.machinery
