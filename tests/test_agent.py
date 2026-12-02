@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from dllm import agent as agent_mod
 from dllm.agent import Agent
 from dllm.config import Limits, Profile
 from dllm.llm import ChatClient, Completion, LLMError
@@ -384,7 +385,9 @@ class AgentTest(unittest.TestCase):
                             ("write", {"path": "b.txt", "content": "x"}))
         agent = self.agent([c, finish("fixed it")])
         res = agent.run("task")
-        self.assertEqual((res.status, res.summary, res.steps), ("done", "fixed it", 2))
+        self.assertEqual((res.status, res.steps), ("done", 2))
+        self.assertTrue(res.summary.startswith("fixed it"))
+        self.assertIn("edit or write that failed: missing.py", res.summary)  # never redone
         self.assertFalse((self.workdir / "b.txt").exists())  # calls after a refused finish still skip
         msgs = [m["content"] for m in self.client.calls[1] if m["role"] == "tool"]
         self.assertTrue(msgs[0].startswith("Error:"))
@@ -402,6 +405,129 @@ class AgentTest(unittest.TestCase):
         c = tool_completion(("read", "{not json"), ("finish", {"summary": "s"}))
         res = self.agent([c]).run("task")
         self.assertEqual((res.status, res.steps), ("done", 1))
+
+    def test_failed_edit_retried_in_same_response_does_not_block_finish(self):
+        (self.workdir / "a.txt").write_text("one\n")
+        c = tool_completion(("edit", {"path": "a.txt", "edits": [{"old_text": "on ", "new_text": "two"}]}),
+                            ("edit", {"path": "./a.txt", "edits": [{"old_text": "one", "new_text": "two"}]}),
+                            ("finish", {"summary": "s"}))
+        res = self.agent([c]).run("task")
+        self.assertEqual((res.status, res.steps, res.summary), ("done", 1, "s"))
+        self.assertEqual((self.workdir / "a.txt").read_text(), "two\n")
+
+    def test_finish_after_unknown_tool_in_same_response_not_run(self):
+        c = tool_completion(("str_replace", {"path": "a.txt"}), ("finish", {"summary": "s"}))
+        res = self.agent([c, finish("ok")]).run("task")
+        self.assertEqual((res.status, res.steps), ("done", 2))
+
+    def test_successful_write_to_path_starting_with_error_does_not_block_finish(self):
+        (self.workdir / "Error: log.txt").write_text("x\n")  # a successful edit echoes the path first
+        c = tool_completion(("edit", {"path": "Error: log.txt", "edits": [{"old_text": "x", "new_text": "y"}]}),
+                            ("finish", {"summary": "s"}))
+        res = self.agent([c, finish("again")]).run("task")
+        self.assertEqual((res.status, res.steps), ("done", 1))
+
+    def test_summary_notes_failed_edit_never_redone(self):
+        bad = ("edit", {"path": "x.py", "edits": [{"old_text": "a", "new_text": "b"}]})
+        res = self.agent([tool_completion(bad), finish("changed x.py")]).run("task")
+        self.assertEqual(res.status, "done")
+        self.assertIn("changed x.py", res.summary)
+        self.assertIn("x.py", res.summary.split("changed x.py", 1)[1])  # the harness note names it
+        self.assertIn("lack the change of an edit or write that failed", res.summary)
+
+    def test_other_edit_to_same_file_does_not_clear_a_failed_edit(self):
+        (self.workdir / "a.txt").write_text("one\ntwo\n")
+        c = tool_completion(("edit", {"path": "a.txt", "edits": [{"old_text": "nope", "new_text": "NEW"}]}),
+                            ("edit", {"path": "a.txt", "edits": [{"old_text": "two", "new_text": "three"}]}),
+                            ("finish", {"summary": "s"}))
+        res = self.agent([c, finish("again")]).run("task")
+        self.assertEqual((res.status, res.steps), ("done", 2))  # the first finish was refused
+        self.assertIn("edit or write that failed: a.txt", res.summary)
+
+    def test_relative_path_redo_clears_an_absolute_failure(self):
+        (self.workdir / "a.txt").write_text("one\n")
+        c = tool_completion(("edit", {"path": str(self.workdir / "a.txt"),
+                                      "edits": [{"old_text": "onee", "new_text": "uno"}]}),
+                            ("edit", {"path": "a.txt", "edits": [{"old_text": "one", "new_text": "uno"}]}),
+                            ("finish", {"summary": "s"}))
+        res = self.agent([c]).run("task")
+        self.assertEqual((res.status, res.steps, res.summary), ("done", 1, "s"))
+
+    def test_bash_redo_leaves_no_note(self):
+        (self.workdir / "b.txt").write_text("b\n")
+        miss = ("edit", {"path": "b.txt", "edits": [{"old_text": "nope", "new_text": "B"}]})
+        res = self.agent([tool_completion(miss), tool_completion(("bash", {"command": "printf 'B\\n' > b.txt"})), finish("by bash")]).run("task")
+        self.assertEqual((res.status, res.summary), ("done", "by bash"))
+
+    def test_failed_edit_on_an_unchanged_file_never_counts_as_landed(self):
+        # A repeat of an edit that already landed, a deletion whose old_text never matched, and a
+        # typo whose new_text happens to be in the file all leave the file as it was at the failure.
+        (self.workdir / "a.txt").write_text("one\n")
+        (self.workdir / "d.py").write_text("a = 1\nold_block()\npass\n")
+        edit = ("edit", {"path": "a.txt", "edits": [{"old_text": "one", "new_text": "uno"}]})
+        cases = [(edit, edit),
+                 (("edit", {"path": "d.py", "edits": [{"old_text": "old_blok()\n", "new_text": ""}]}),),
+                 (("edit", {"path": "d.py", "edits": [{"old_text": "paas", "new_text": "pass"}]}),)]
+        for calls in cases:
+            with self.subTest(calls=calls[-1][1]["path"]):
+                res = self.agent([tool_completion(*calls, ("finish", {"summary": "s"})), finish("again")]).run("task")
+                self.assertEqual((res.status, res.steps), ("done", 2))
+                self.assertIn(calls[-1][1]["path"], res.summary)
+        self.assertEqual((self.workdir / "d.py").read_text(), "a = 1\nold_block()\npass\n")
+
+    def test_landed_reads_only_what_the_file_tools_read(self):
+        wd = self.workdir
+        (wd / "w.txt").write_bytes(b"x\r\n")
+        (wd / "b.bin").write_bytes(b"\xff\xfe")
+        os.mkfifo(str(wd / "fifo"))
+        cases = [("write", {"path": "w.txt", "content": "x\n"}, True),
+                 ("write", {"path": "w.txt", "content": "y"}, False),
+                 ("edit", {"path": "b.bin", "edits": [{"old_text": "a", "new_text": "b"}]}, False),
+                 ("write", {"path": "../outside", "content": ""}, False),
+                 ("write", {"path": "fifo", "content": "x"}, False),
+                 ("write", {"path": "a\x00b", "content": "x"}, False),
+                 ("write", {"path": "\ud800", "content": "x"}, False)]
+        for name, args, want in cases:
+            with self.subTest(path=args["path"]):
+                done = []
+                t = threading.Thread(target=lambda: done.append(agent_mod._landed(wd, name, args, None)),
+                                     daemon=True)
+                t.start()
+                t.join(5)
+                self.assertEqual(done, [want])
+        (wd / "big.txt").write_text("abc")
+        with mock.patch("dllm.tools.MAX_FILE_BYTES", 2):
+            self.assertFalse(agent_mod._landed(wd, "write", {"path": "big.txt", "content": "abc"}, None))
+
+    def test_failed_edit_with_unusable_path_ends_the_run_normally(self):
+        os.mkfifo(str(self.workdir / "fifo"))
+        for path in ("a\x00b", "\ud800", "fifo"):
+            with self.subTest(path=path):
+                c = tool_completion(("edit", {"path": path, "edits": [{"old_text": "x", "new_text": "y"}]}),
+                                    ("finish", {"summary": "s"}))
+                done = []
+                t = threading.Thread(target=lambda: done.append(self.agent([c, finish("again")]).run("task")),
+                                     daemon=True)
+                t.start()
+                t.join(10)
+                self.assertEqual(len(done), 1, "run hung")
+                self.assertEqual((done[0].status, done[0].steps), ("done", 2))
+
+    def test_unknown_tool_with_invalid_json_blocks_finish(self):
+        c = tool_completion(("edti", "{not json"), ("finish", {"summary": "s"}))
+        res = self.agent([c, finish("again")]).run("task")
+        self.assertEqual((res.status, res.steps, res.summary), ("done", 2, "again"))
+
+    def test_edit_without_path_blocks_finish_but_adds_no_note(self):
+        c = tool_completion(("edit", {"edits": [{"old_text": "a", "new_text": "b"}]}),
+                            ("finish", {"summary": "s"}))
+        res = self.agent([c, finish("again")]).run("task")
+        self.assertEqual((res.status, res.steps, res.summary), ("done", 2, "again"))
+
+    def test_summary_has_no_note_when_failed_edit_was_redone(self):
+        bad = ("edit", {"path": "x.py", "edits": [{"old_text": "a", "new_text": "b"}]})
+        res = self.agent([tool_completion(bad), write("x.py", "b"), finish("made x.py")]).run("task")
+        self.assertEqual(res.summary, "made x.py")
 
     def test_finish_after_failed_read_still_runs(self):
         # Only a failed edit or write means the summary could claim work that did not happen.

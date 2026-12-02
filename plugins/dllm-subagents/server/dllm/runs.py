@@ -69,6 +69,10 @@ class RunRecord:
     ignored: List[str] = field(default_factory=list)
     error: Optional[str] = None
     nested: List[str] = field(default_factory=list)  # untracked nested git repositories, not snapshotted
+    # Filter driver settings at before-time (snapshot.filter_config): the only ones snapshots and
+    # undo run, so a driver command the run adds or changes never does (a pinned driver still reads
+    # files and config the run can change). Older records lack it: none run.
+    filters: Dict[str, str] = field(default_factory=dict)
 
     def save(self, path: Path) -> None:
         path = Path(path)
@@ -81,6 +85,10 @@ class RunRecord:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise ValueError("run record is not a JSON object")
+        filters = data.get("filters", {})
+        if not (isinstance(filters, dict) and all(
+                isinstance(k, str) and isinstance(v, str) for k, v in filters.items())):
+            raise ValueError("run record has malformed filters")  # undo runs them as commands
         known = {f.name for f in fields(cls)}
         return cls(**{k: v for k, v in data.items() if k in known})
 
@@ -265,14 +273,15 @@ class RunManager:
         lock = self._acquire(repo, run_id)
         run: Optional[_Run] = None
         try:
-            before, nested = snapshot.take_snapshot(repo)
+            filters = snapshot.filter_config(repo)
+            before, nested = snapshot.take_snapshot(repo, filters=filters)
             # A nested repo stays out even if the run deletes its .git, or undo would delete its files.
             ignored = _merged(snapshot.ignored_paths(repo), nested)
             record = RunRecord(
                 run_id=run_id, workdir=workdir, repo=lock.key, before_tree=before, after_tree=None,
                 status="running", started_at=time.time(), ended_at=None, provider=name,
                 model=model or profile.model, ignored=ignored,
-                nested=[redact(p, known_keys) for p in nested],
+                nested=[redact(p, known_keys) for p in nested], filters=filters,
             )
             run = _Run(record, directory, lock)
             record.save(run.record_path)
@@ -361,7 +370,7 @@ class RunManager:
                 raise RunError("run %s was already undone" % run_id)
             try:
                 snapshot.undo(Path(record.repo), record.before_tree, record.after_tree,
-                              protect=record.ignored)
+                              protect=record.ignored, filters=record.filters)
             except snapshot.SnapshotError as exc:
                 raise RunError(str(exc))
             record.undone = True
@@ -447,7 +456,8 @@ class RunManager:
         after: Optional[str] = None
         nested: List[str] = []
         try:
-            after, nested = snapshot.take_snapshot(repo, exclude=rec.ignored, keep_from=rec.before_tree)
+            after, nested = snapshot.take_snapshot(repo, exclude=rec.ignored, keep_from=rec.before_tree,
+                                                   filters=rec.filters)
         except Exception as exc:
             status = "error"
             errors.append("could not snapshot the working tree after the run: %s" % exc)
@@ -510,7 +520,8 @@ class RunManager:
         after: Optional[str] = None
         error = "the server shut down before the run stopped"
         try:
-            after = snapshot.snapshot_tree(Path(rec.repo), exclude=rec.ignored, keep_from=rec.before_tree)
+            after = snapshot.snapshot_tree(Path(rec.repo), exclude=rec.ignored, keep_from=rec.before_tree,
+                                           filters=rec.filters)
         except Exception as exc:
             error += "; could not snapshot the working tree after the run: %s" % exc
         with run.save_lock:

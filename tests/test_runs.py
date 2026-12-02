@@ -567,11 +567,11 @@ class RunsTest(unittest.TestCase):
         real = snapshot.take_snapshot
         calls = []
 
-        def flaky(repo, exclude=(), keep_from=None):
+        def flaky(repo, exclude=(), keep_from=None, filters=None):
             calls.append(exclude)
             if len(calls) > 1:
                 raise snapshot.SnapshotError("disk on fire")
-            return real(repo, exclude, keep_from)
+            return real(repo, exclude, keep_from, filters)
 
         m = self.manager([write("x.txt"), finish()], [finish()])
         with mock.patch.object(snapshot, "take_snapshot", flaky):
@@ -677,6 +677,46 @@ class RunsTest(unittest.TestCase):
         self.assertEqual((self.repo / "new.txt").read_text(), "user edit\n")
         self.assertFalse(self.record(rid).undone)
 
+    def test_undo_after_restart_uses_filters_pinned_at_start(self):
+        # A user filter (git-lfs, say) keeps working; the run's redefinition of it never runs.
+        git(self.repo, "config", "filter.up.clean", "tr a-z A-Z")
+        git(self.repo, "config", "filter.up.smudge", "tr A-Z a-z")
+        git(self.repo, "config", "filter.up.required", "true")
+        (self.repo / ".gitattributes").write_text("*.dat filter=up\n")
+        (self.repo / "f.dat").write_text("hello\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "filter")
+        git(self.repo, "status")
+        m = self.manager([bash("git config filter.up.smudge cat"), write("f.dat", "world\n"), finish()])
+        rid = m.start("t", workdir=str(self.repo))
+        self.assertEqual(m.wait(rid, 20)["status"], "done")
+        self.assertEqual(self.record(rid).filters["filter.up.smudge"], "tr A-Z a-z")
+        m.shutdown()
+        m2 = RunManager(settings(), client_factory=lambda p, k, mo: FakeClient([]))
+        self.addCleanup(m2.shutdown)
+        m2.undo(rid)
+        self.assertEqual((self.repo / "f.dat").read_text(), "hello\n")
+
+    def test_undo_refuses_a_record_with_malformed_filters(self):
+        # Undo runs a record's filters as git config, so a bad shape is refused, not half-used.
+        m = self.manager([write("new.txt"), finish()])
+        rid = m.start("t", workdir=str(self.repo))
+        self.assertEqual(m.wait(rid, 20)["status"], "done")
+        m.shutdown()
+        path = self.runs_path / (rid + ".json")
+        data = json.loads(path.read_text())
+        for bad in (["filter.x.clean"], {"filter.x.clean": None}, {"filter.x.clean": 1}):
+            with self.subTest(bad=bad):
+                path.write_text(json.dumps(dict(data, filters=bad)))
+                m2 = RunManager(settings(), client_factory=lambda p, k, mo: FakeClient([]))
+                self.addCleanup(m2.shutdown)
+                with self.assertRaisesRegex(RunError, "malformed filters"):
+                    m2.undo(rid)
+        self.assertTrue((self.repo / "new.txt").exists())
+        data.pop("filters")  # an older record: no filters, none run
+        path.write_text(json.dumps(data))
+        self.assertEqual(RunRecord.load(path).filters, {})
+
     def test_undo_after_restart(self):
         m = self.manager([write("new.txt"), finish()])
         rid = m.start("t", workdir=str(self.repo))
@@ -713,9 +753,9 @@ class RunsTest(unittest.TestCase):
         protects = []
         real_undo = snapshot.undo
 
-        def spy(repo, before, after, protect=()):
+        def spy(repo, before, after, protect=(), filters=None):
             protects.append(list(protect))
-            return real_undo(repo, before, after, protect=protect)
+            return real_undo(repo, before, after, protect=protect, filters=filters)
 
         m2 = RunManager(settings(), client_factory=lambda p, k, mo: FakeClient([]))
         self.addCleanup(m2.shutdown)
