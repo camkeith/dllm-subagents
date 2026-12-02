@@ -146,7 +146,13 @@ def _run_model_tests(replacements):
             ".git", "__pycache__", "*.pyc"))
         for rel, source in replacements.items():
             path = _os.path.join(copy, rel)
-            if _os.path.islink(path):  # a link the model planted would redirect the write
+            parent = copy
+            for part in rel.split("/")[:-1]:  # a linked directory would redirect the write: refuse
+                parent = _os.path.join(parent, part)
+                if _os.path.islink(parent):
+                    raise RuntimeError("refusing to write %s into the repo copy: %s is a symlink"
+                                       % (rel, _os.path.relpath(parent, copy)))
+            if _os.path.islink(path):  # a linked file is replaced, not written through
                 _os.unlink(path)
             with open(path, "w", encoding="utf-8") as f:
                 f.write(source)

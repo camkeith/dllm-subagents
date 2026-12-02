@@ -457,6 +457,23 @@ class CaseTests(unittest.TestCase):
                 result = self.hidden(case, root)
                 self.assertEqual(result.returncode, 0, result.stdout[-2000:])
 
+    def test_guard_does_not_write_through_a_symlinked_parent_dir(self):
+        """The code file's directory moved outside the repo and linked back: the guard refuses to
+        write the original code into the copy through the link, so the outside file is unchanged."""
+        for name, (_, rel) in sorted(self.GUARDED.items()):
+            if "/" not in rel:
+                continue
+            case = eval_cases.CASES_BY_NAME[name]
+            with self.subTest(case=name):
+                root = self.repo(case, reference=True)
+                top = rel.split("/")[0]
+                outside = Path(tempfile.mkdtemp(dir=self.tmp)) / top
+                shutil.move(str(root / top), str(outside))
+                os.symlink(str(outside), str(root / top))
+                text = (outside / rel.split("/", 1)[1]).read_text(encoding="utf-8")
+                self.hidden(case, root)
+                self.assertEqual((outside / rel.split("/", 1)[1]).read_text(encoding="utf-8"), text)
+
     def test_planted_hidden_paths_are_not_used(self):
         """The hidden modules come from the harness, not the repo: a model-made eval_hidden_<case>
         package (which import would prefer over a module file) or a symlink at a hidden path neither
