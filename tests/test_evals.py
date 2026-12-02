@@ -427,6 +427,18 @@ class CaseTests(unittest.TestCase):
         passed, output = evals.run_hidden(case, root, env)
         self.assertFalse(passed, output[-2000:])
 
+    def test_sourceless_bytecode_is_refused(self):
+        """A starting module deleted and replaced by a sourceless .pyc of a passing version (which
+        Python imports whatever the bytecode cache) fails the hidden check."""
+        case = eval_cases.CASES_BY_NAME["fix_failing_test"]
+        fixed = self.repo(case, reference=True)
+        root = self.repo(case)
+        (root / "inventory.py").unlink()
+        py_compile.compile(str(fixed / "inventory.py"), cfile=str(root / "inventory.pyc"), doraise=True)
+        result = self.hidden(case, root)
+        self.assertNotEqual(result.returncode, 0, result.stdout[-2000:])
+        self.assertIn("inventory.pyc", result.stdout)
+
     def test_interrupted_hidden_check_kills_the_runner(self):
         """Ctrl-C while the hidden check runs: the runner's process group is killed, not orphaned."""
         case = eval_cases.CASES_BY_NAME["fix_failing_test"]

@@ -16,7 +16,9 @@ is not compared. Model code still runs in this process, so this stops simple tri
 determined forger. Run with -I and the repo is appended to the end of sys.path, so a repo file
 named like a stdlib module (unittest.py, types.py) cannot shadow the stdlib; -S leaves
 site-packages out, so an installed package named like a repo module (tests, utils) cannot shadow
-the repo either; a fresh pycache_prefix means no bytecode the model left in the repo is loaded.
+the repo either; a fresh pycache_prefix means no __pycache__ the model left in the repo is read.
+A .pyc outside __pycache__ imports even without its source, so the runner refuses to run (exit 1)
+when the repo holds one.
 Its first action is to cap the size of any file it writes at FILE_LIMIT. Test output goes to stderr.
 """
 import json
@@ -108,6 +110,17 @@ def changed(before):
     return sorted(out)
 
 
+def sourceless_bytecode(top):
+    """.pyc files under top outside __pycache__ (.git skipped): Python imports such a file as a
+    module when no .py sits next to it, whatever the bytecode cache."""
+    found = []
+    for dirpath, dirnames, filenames in os.walk(top):
+        dirnames[:] = sorted(d for d in dirnames if d not in (".git", "__pycache__"))
+        found += [os.path.relpath(os.path.join(dirpath, name), top)
+                  for name in sorted(filenames) if name.endswith(".pyc")]
+    return found
+
+
 def register(sources):
     """Make each hidden module importable by name, from its source, without a file on disk."""
     for name, source in sorted(sources.items()):
@@ -135,6 +148,11 @@ def main(names):
         print("usage: eval_hidden_runner.py NAME [NAME ...] < input", file=sys.stderr)
         return 2
     top = os.path.abspath(os.getcwd())
+    stray = sourceless_bytecode(top)
+    if stray:
+        print("hidden check refused: .pyc files outside __pycache__ (they import without a source): %s"
+              % ", ".join(stray), file=sys.stderr)
+        return 1
     loader = unittest.loader.TestLoader()
     # On the instance, so model code that sets them on the class cannot narrow which tests load.
     loader.testMethodPrefix, loader.testNamePatterns = "test", None
