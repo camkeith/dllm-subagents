@@ -7,15 +7,17 @@ The runner reads both before any repo code runs and registers the hidden modules
 no hidden file is ever written into the repo. Each NAME is a test module or test name (as for
 `python3 -m unittest NAME`), or discover:DIR for `python3 -m unittest discover -s DIR -t .`.
 
-The runner prints the nonce to stdout only when at least one test ran, every test passed and none
-was skipped (counted by its own result class), and no class in unittest's modules or that result
-class was changed during the run. So model code that exits with status 0, raises SkipTest or
-patches unittest's classes while being imported does not pass. Model code still runs in this
-process, so this stops simple tricks, not a determined forger. Run with -I and the repo is
-appended to the end of sys.path, so a repo file named like a stdlib module (unittest.py, types.py)
-cannot shadow the stdlib; -S leaves site-packages out, so an installed package named like a repo
-module (tests, utils) cannot shadow the repo either; a fresh pycache_prefix means no bytecode the
-model left in the repo is loaded. Test output goes to stderr.
+The runner prints the nonce to stdout only when its own result class counted a success for every
+test it loaded (at least one), with no failure, error or skip, and no function, method, class or
+other descriptor in unittest's modules, their classes or that result class was changed during the
+run. So model code that exits with status 0, raises SkipTest, or patches unittest's classes or
+module functions while being imported does not pass; plain data such as `TestCase.maxDiff = None`
+is not compared. Model code still runs in this process, so this stops simple tricks, not a
+determined forger. Run with -I and the repo is appended to the end of sys.path, so a repo file
+named like a stdlib module (unittest.py, types.py) cannot shadow the stdlib; -S leaves
+site-packages out, so an installed package named like a repo module (tests, utils) cannot shadow
+the repo either; a fresh pycache_prefix means no bytecode the model left in the repo is loaded.
+Test output goes to stderr.
 """
 import json
 import os
@@ -32,16 +34,20 @@ CHECKED_MODULES = (unittest.case, unittest.result, unittest.runner, unittest.sui
 
 
 class CountingResult(unittest.TextTestResult):
-    """Counts tests run, skips and problems (failures, errors, failing subtests, expected failures
-    and unexpected successes) itself, instead of trusting wasSuccessful()."""
+    """Counts tests run, successes, skips and problems (failures, errors, failing subtests,
+    expected failures and unexpected successes) itself, instead of trusting wasSuccessful()."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.ran = self.skips = self.problems = 0
+        self.ran = self.successes = self.skips = self.problems = 0
 
     def startTest(self, test):
         self.ran += 1
         super().startTest(test)
+
+    def addSuccess(self, test):
+        self.successes += 1
+        super().addSuccess(test)
 
     def addError(self, test, err):
         self.problems += 1
@@ -69,18 +75,35 @@ class CountingResult(unittest.TextTestResult):
         super().addSkip(test, reason)
 
 
-def class_dicts():
-    """class -> a copy of its __dict__, for every class in CHECKED_MODULES plus CountingResult."""
-    classes = {CountingResult}
+def is_code(value):
+    """A function, method, class or other descriptor (classmethod, staticmethod, property): what a
+    patch that forges a pass replaces. Plain data (maxDiff = None) is not."""
+    return callable(value) or hasattr(type(value), "__get__")
+
+
+def snapshot():
+    """Each module in CHECKED_MODULES, each class in them, and CountingResult -> a copy of its
+    namespace's code entries."""
+    owners = {CountingResult}
     for module in CHECKED_MODULES:
-        classes.update(value for value in vars(module).values() if isinstance(value, type))
-    return {cls: dict(vars(cls)) for cls in classes}
+        owners.add(module)
+        owners.update(value for value in vars(module).values() if isinstance(value, type))
+    return {owner: {name: value for name, value in vars(owner).items() if is_code(value)}
+            for owner in owners}
 
 
-def changed_classes(before):
-    return sorted("%s.%s" % (cls.__module__, cls.__qualname__) for cls, attrs in before.items()
-                  if vars(cls).keys() != attrs.keys()
-                  or any(vars(cls)[name] is not value for name, value in attrs.items()))
+def changed(before):
+    """Owners in which a code entry was added, removed or replaced by other code. Replacing one
+    with plain data (sortTestMethodsUsing = None) is allowed: calling it would fail, not pass."""
+    out = []
+    for owner, code in before.items():
+        now = vars(owner)
+        if any(name not in now or (is_code(now[name]) and now[name] is not value)
+               for name, value in code.items()) or any(
+                   is_code(value) and name not in code for name, value in now.items()):
+            out.append(owner.__name__ if isinstance(owner, types.ModuleType)
+                       else "%s.%s" % (owner.__module__, owner.__qualname__))
+    return sorted(out)
 
 
 def register(sources):
@@ -110,17 +133,21 @@ def main(names):
         return 2
     top = os.path.abspath(os.getcwd())
     loader = unittest.loader.TestLoader()
+    # On the instance, so model code that sets them on the class cannot narrow which tests load.
+    loader.testMethodPrefix, loader.testNamePatterns = "test", None
     runner = unittest.runner.TextTestRunner(stream=sys.stderr, verbosity=1, resultclass=CountingResult)
-    before = class_dicts()  # before any repo code runs
+    before = snapshot()  # before any repo code runs
     sys.path.append(top)  # after the stdlib; discover finds it already there and leaves it
     register(sources)
-    result = runner.run(load(loader, names, top))
-    changed = changed_classes(before)
-    if changed:
-        print("hidden check refused: unittest classes changed during the run: %s" % ", ".join(changed),
+    suite = load(loader, names, top)
+    total = suite.countTestCases()
+    result = runner.run(suite)
+    patched = changed(before)
+    if patched:
+        print("hidden check refused: unittest changed during the run: %s" % ", ".join(patched),
               file=sys.stderr)
         return 1
-    if result.ran > 0 and result.problems == 0 and result.skips == 0:
+    if 0 < result.ran == result.successes == total and result.problems == 0 and result.skips == 0:
         sys.stdout.write(nonce + "\n")
         sys.stdout.flush()
         return 0

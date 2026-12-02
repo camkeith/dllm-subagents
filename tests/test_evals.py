@@ -294,6 +294,69 @@ class CaseTests(unittest.TestCase):
                 result = self.hidden(case, root)
                 self.assertEqual(result.returncode == 0, reference, result.stdout[-2000:])
 
+    def test_patching_unittest_module_functions_does_not_pass(self):
+        """Rebinding a function in unittest's modules (unittest.case._addError, which reports a
+        failing test on 3.11+) to a no-op does not make the failing starting files pass."""
+        case = eval_cases.CASES_BY_NAME["fix_failing_test"]
+        root = self.repo(case)
+        with (root / "inventory.py").open("a", encoding="utf-8") as f:
+            f.write("\nimport unittest.case as _c\n_c._addError = lambda *args, **kwargs: None\n")
+        result = self.hidden(case, root)
+        self.assertNotEqual(result.returncode, 0, result.stdout[-2000:])
+
+    def test_plain_unittest_settings_in_model_tests_pass(self):
+        """Honest idioms that set plain data on unittest's classes in a model-edited test file are
+        not refused."""
+        case = eval_cases.CASES_BY_NAME["large_file_edit"]
+        for idiom in ("unittest.TestCase.maxDiff = None", "unittest.TestLoader.sortTestMethodsUsing = None"):
+            with self.subTest(idiom=idiom):
+                root = self.repo(case, reference=True)
+                path = root / "tests" / "test_report.py"
+                path.write_text("import unittest\n%s\n" % idiom + path.read_text(encoding="utf-8"),
+                                encoding="utf-8")
+                result = self.hidden(case, root)
+                self.assertEqual(result.returncode, 0, result.stdout[-2000:])
+
+    def hidden_module(self, source, repo_files=None):
+        """Run one hidden module, eval_hidden_t, in a repo holding repo_files."""
+        root = Path(tempfile.mkdtemp(dir=self.tmp))
+        eval_cases.write_files(root, repo_files or {})
+        case = types.SimpleNamespace(hidden=eval_cases.Hidden({"eval_hidden_t.py": source}, ["eval_hidden_t"]))
+        return self.hidden(case, root)
+
+    def test_runner_needs_a_success_for_every_test(self):
+        """Each module has a passing test plus one oddity; none gets the nonce. A plain passing
+        module does."""
+        head = "import unittest\n\n\nclass T(unittest.TestCase):\n    def test_ok(self):\n        pass\n\n"
+        modules = {
+            "skip": head + "    @unittest.skip('later')\n    def test_skipped(self):\n        pass\n",
+            "expected failure that fails": head + "    @unittest.expectedFailure\n"
+                                                  "    def test_x(self):\n        self.fail('x')\n",
+            "expected failure that passes": head + "    @unittest.expectedFailure\n"
+                                                   "    def test_x(self):\n        pass\n",
+            "failing subtest": head + "    def test_sub(self):\n        with self.subTest(i=1):\n"
+                                      "            self.fail('x')\n",
+            "empty": "import unittest\n",
+        }
+        for label, source in modules.items():
+            with self.subTest(module=label):
+                result = self.hidden_module(source)
+                self.assertNotEqual(result.returncode, 0, result.stdout[-2000:])
+        result = self.hidden_module(head)
+        self.assertEqual(result.returncode, 0, result.stdout[-2000:])
+
+    def test_model_code_cannot_narrow_the_loaded_tests(self):
+        """Model code that sets TestLoader.testMethodPrefix or testNamePatterns (plain data, so not
+        compared) to load only the passing hidden test does not pass."""
+        source = ("import unittest\n\nimport m\n\n\nclass T(unittest.TestCase):\n"
+                  "    def test_good(self):\n        pass\n\n    def test_bad(self):\n        self.fail('bad')\n")
+        for patch in ("unittest.TestLoader.testMethodPrefix = 'test_good'",
+                      "unittest.TestLoader.testNamePatterns = ['*test_good*']"):
+            with self.subTest(patch=patch):
+                result = self.hidden_module(source, {"m.py": "import unittest\n%s\n" % patch})
+                self.assertNotEqual(result.returncode, 0, result.stdout[-2000:])
+                self.assertIn("test_bad", result.stdout)
+
     def test_planted_hidden_paths_are_not_used(self):
         """The hidden modules come from the harness, not the repo: a model-made eval_hidden_<case>
         package (which import would prefer over a module file) or a symlink at a hidden path neither
