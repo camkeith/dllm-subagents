@@ -389,6 +389,29 @@ class CaseTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0, result.stdout[-2000:])
                 self.assertIn("pass on the original code", result.stdout)
 
+    def test_model_tests_may_import_helpers_the_model_added(self):
+        """A correct solution whose tests import a helper the model added to the code: the
+        guard appends the model's new top-level definitions to the original code, so those tests still
+        load there and fail for the right reason. (large_file_edit is left out: its brief allows no
+        other change to report.py.)"""
+        helper = ("\n\nimport functools\n\n\n@functools.lru_cache(maxsize=None)\n"
+                  "def added_helper_total(quantities):\n    return sum(quantities)\n")
+        for name, (test_file, code_file) in self.GUARDED.items():
+            if name == "large_file_edit":
+                continue
+            case = eval_cases.CASES_BY_NAME[name]
+            with self.subTest(case=name):
+                root = self.repo(case, reference=True)
+                with (root / code_file).open("a", encoding="utf-8") as f:
+                    f.write(helper)
+                with (root / test_file).open("a", encoding="utf-8") as f:
+                    f.write("\n\nfrom %s import added_helper_total\n\n\nclass HelperTest(unittest.TestCase):\n"
+                            "    def test_total(self):\n"
+                            "        self.assertEqual(added_helper_total((2, 3)), 5)\n"
+                            % code_file[:-len(".py")].replace("/", "."))
+                result = self.hidden(case, root)
+                self.assertEqual(result.returncode, 0, result.stdout[-3000:])
+
     def test_repo_copies_keep_symlinks(self):
         """The hidden checks copy the repo to run the model's tests; a symlink loop the model left
         must be copied as a link, not followed."""

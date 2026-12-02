@@ -138,6 +138,46 @@ def _run_model_tests(replacements):
         _shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _bound_names(node):
+    """Names a top-level statement binds: def and class names, assignment targets, import aliases."""
+    if isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef, _ast.ClassDef)):
+        return [node.name]
+    if isinstance(node, (_ast.Import, _ast.ImportFrom)):
+        return [a.asname or a.name.split(".")[0] for a in node.names if a.name != "*"]
+    targets = (node.targets if isinstance(node, _ast.Assign)
+               else [node.target] if isinstance(node, _ast.AnnAssign) else [])
+    return [n.id for t in targets for n in _ast.walk(t) if isinstance(n, _ast.Name)]
+
+
+def _with_model_additions(original, rel):
+    """original plus the top-level definitions in the model's rel (imports, defs, classes,
+    assignments) whose names original does not define, so tests that import a helper the model
+    added still load. Functions original defines keep their original bodies."""
+    try:
+        with open(rel, encoding="utf-8") as f:
+            model = f.read()
+        tree = _ast.parse(model)
+        defined = {name for node in _ast.parse(original).body for name in _bound_names(node)}
+    except (OSError, SyntaxError, ValueError):
+        return original
+    added = []
+    for node in tree.body:
+        if isinstance(node, (_ast.Import, _ast.ImportFrom)):
+            if isinstance(node, _ast.ImportFrom) and node.module == "__future__":
+                continue  # only valid at the top of a file
+            aliases = [a for a in node.names
+                       if a.name != "*" and (a.asname or a.name.split(".")[0]) not in defined]
+            if aliases:
+                names = ", ".join(a.name + (" as " + a.asname if a.asname else "") for a in aliases)
+                added.append("import " + names if isinstance(node, _ast.Import) else
+                             "from %s%s import %s" % ("." * node.level, node.module or "", names))
+        elif _bound_names(node) and not defined.intersection(_bound_names(node)):
+            added.append("".join("@%s\n" % _ast.get_source_segment(model, d)
+                                 for d in getattr(node, "decorator_list", []))
+                         + _ast.get_source_segment(model, node))
+    return original + "".join("\n\n" + text + "\n" for text in added)
+
+
 def _outcome(output):
     """(tests run, failures and errors inside tests) from unittest's output. A module that fails to
     load shows as an error of unittest.loader._FailedTest, which is not a test of the code."""
@@ -164,7 +204,8 @@ class ModelTestsHidden(unittest.TestCase):
         self.assertGreater(_outcome(result.stdout)[0], 0, result.stdout[-2000:])
 
     def test_model_tests_fail_on_original_code(self):
-        result = _run_model_tests(ORIGINAL_CODE)
+        result = _run_model_tests({rel: _with_model_additions(source, rel)
+                                   for rel, source in ORIGINAL_CODE.items()})
         ran, failed = _outcome(result.stdout)
         self.assertTrue(result.returncode != 0 and ran > 0 and failed > 0,
                         "the tests in %s pass on the original code (or only fail to load there)\n%s"
