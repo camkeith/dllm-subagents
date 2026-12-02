@@ -293,10 +293,10 @@ class AgentTest(unittest.TestCase):
         self.assertEqual((res.provider_error, res.http_status), (False, 400))
 
     def test_provider_error_by_http_status(self):
-        """Auth, missing model, rate limits, server errors and failures without a status are the
-        provider's; other 4xx (400, 413, 422) are the run's own."""
-        cases = {None: True, 302: True, 401: True, 403: True, 404: True, 429: True, 500: True, 503: True,
-                 400: False, 413: False, 422: False}
+        """Auth, no credits, missing model, request timeouts, rate limits, server errors and
+        failures without a status are the provider's; other 4xx (400, 413, 422) are the run's own."""
+        cases = {None: True, 302: True, 401: True, 402: True, 403: True, 404: True, 408: True, 429: True,
+                 500: True, 503: True, 400: False, 413: False, 422: False}
         for status, provider in cases.items():
             def boom(messages, status=status):
                 raise LLMError("failed", status)

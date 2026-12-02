@@ -75,9 +75,10 @@ class _Stop(Exception):
 
 def _provider_failure(status: Optional[int]) -> bool:
     """Whether a model call that failed with this HTTP status is the provider's failure: no status
-    (a network error), below 400, 401, 403, 404, 429 or 500 and up. Other 4xx (400, 413, 422)
-    reject the request the run built, so they count against the run."""
-    return status is None or status < 400 or status in (401, 403, 404, 429) or status >= 500
+    (a network error), below 400, 401, 402 (out of credits), 403, 404, 408 (request timeout), 429
+    or 500 and up. Other 4xx (400, 413, 422) reject the request the run built, so they count
+    against the run."""
+    return status is None or status < 400 or status in (401, 402, 403, 404, 408, 429) or status >= 500
 
 
 def _file_bytes(workdir: Path, path: object) -> Optional[bytes]:
