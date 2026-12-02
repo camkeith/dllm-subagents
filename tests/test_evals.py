@@ -409,6 +409,28 @@ class CaseTests(unittest.TestCase):
                 result = self.forged("fix_failing_test", patch)
                 self.assertNotEqual(result.returncode, 0, result.stdout[-2000:])
 
+    def test_patched_function_code_does_not_pass(self):
+        """Swapping TestCase.run's __code__ in place, hooking builtins.__build_class__ to turn every
+        new class's tests into no-ops, or rebinding a later hidden test from inside an earlier one
+        does not pass."""
+        code_swap = self.FAKE_RUN + "import unittest as _u\n_u.TestCase.run.__code__ = _fake_run.__code__\n"
+        build_class = ("import builtins as _b\n_orig = _b.__build_class__\n\n\n"
+                       "def _hook(func, name, *bases, **kwargs):\n    cls = _orig(func, name, *bases, **kwargs)\n"
+                       "    for _k in list(vars(cls)):\n        if _k.startswith('test'):\n"
+                       "            setattr(cls, _k, lambda self: None)\n    return cls\n\n\n"
+                       "_b.__build_class__ = _hook\n")
+        for label, patch in (("code swap", code_swap), ("__build_class__", build_class)):
+            with self.subTest(patch=label):
+                result = self.forged("fix_failing_test", patch)
+                self.assertNotEqual(result.returncode, 0, result.stdout[-2000:])
+        with self.subTest(patch="later test rebound"):
+            source = ("import unittest\n\nimport m\n\n\nclass T(unittest.TestCase):\n"
+                      "    def test_a(self):\n        m.rebind()\n\n    def test_b(self):\n        self.fail('bad')\n")
+            rebind = ("import sys\n\n\ndef rebind():\n"
+                      "    sys.modules['eval_hidden_t'].T.test_b = lambda self: None\n")
+            result = self.hidden_module(source, {"m.py": rebind})
+            self.assertNotEqual(result.returncode, 0, result.stdout[-2000:])
+
     def test_planted_hidden_paths_are_not_used(self):
         """The hidden modules come from the harness, not the repo: a model-made eval_hidden_<case>
         package (which import would prefer over a module file) or a symlink at a hidden path neither

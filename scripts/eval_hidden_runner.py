@@ -24,6 +24,7 @@ A .pyc outside __pycache__ imports even without its source, so the runner refuse
 when the repo holds one.
 Its first action is to cap the size of any file it writes at FILE_LIMIT. Test output goes to stderr.
 """
+import builtins
 import json
 import os
 import resource
@@ -85,7 +86,8 @@ class CountingResult(unittest.TextTestResult):
 
 
 def make_checks(_any=any, _vars=vars, _callable=callable, _hasattr=hasattr, _type=type,
-                _isinstance=isinstance, _sorted=sorted, _ModuleType=types.ModuleType):
+                _isinstance=isinstance, _sorted=sorted, _getattr=getattr, _tuple=tuple, _list=list,
+                _ModuleType=types.ModuleType, _FunctionType=types.FunctionType):
     """(snapshot, changed), with every builtin and type they use bound here, when the runner is
     imported, so repo code that later rebinds a builtin or one of this module's names cannot
     change how they decide."""
@@ -95,24 +97,40 @@ def make_checks(_any=any, _vars=vars, _callable=callable, _hasattr=hasattr, _typ
         what a patch that forges a pass replaces. Plain data (maxDiff = None) is not."""
         return _callable(value) or _hasattr(_type(value), "__get__")
 
-    def snapshot(modules, extra=()):
-        """Each module in modules, each class in them, and each class in extra -> a copy of its
-        namespace's code entries."""
-        owners = list(extra)
+    def functions(value):
+        """(function, its __code__, __defaults__, __kwdefaults__) for value and for the functions
+        inside it (a classmethod's or staticmethod's __func__, a property's fget, fset, fdel), so
+        code swapped into an unchanged function object is seen too."""
+        return _tuple((f, f.__code__, f.__defaults__, f.__kwdefaults__)
+                      for f in (value, _getattr(value, "__func__", None), _getattr(value, "fget", None),
+                                _getattr(value, "fset", None), _getattr(value, "fdel", None))
+                      if _isinstance(f, _FunctionType))
+
+    def snapshot(modules, extra=(), defined_in=()):
+        """Each module in modules, each class in them, each class in extra and each class defined in
+        a module of defined_in -> its namespace's code entries, each with functions(entry)."""
+        owners = _list(extra)
         for module in modules:
             owners.append(module)
             owners.extend(value for value in _vars(module).values() if _isinstance(value, _type))
-        return {owner: {name: value for name, value in _vars(owner).items() if is_code(value)}
+        for module in defined_in:
+            owners.extend(value for value in _vars(module).values()
+                          if _isinstance(value, _type) and value.__module__ == module.__name__)
+        return {owner: {name: (value, functions(value)) for name, value in _vars(owner).items()
+                        if is_code(value)}
                 for owner in owners}
 
     def changed(before):
-        """Owners in which a code entry was added, removed or replaced by other code. Replacing one
-        with plain data (sortTestMethodsUsing = None) is allowed: calling it would fail, not pass."""
+        """Owners in which a code entry was added, removed or replaced by other code, or one of its
+        functions got another __code__, __defaults__ or __kwdefaults__. Replacing an entry with
+        plain data (sortTestMethodsUsing = None) is allowed: calling it would fail, not pass."""
         out = []
         for owner, code in before.items():
             now = _vars(owner)
             if _any(name not in now or (is_code(now[name]) and now[name] is not value)
-                    for name, value in code.items()) or _any(
+                    or _any(f.__code__ is not c or f.__defaults__ is not d or f.__kwdefaults__ is not k
+                            for f, c, d, k in funcs)
+                    for name, (value, funcs) in code.items()) or _any(
                         is_code(value) and name not in code for name, value in now.items()):
                 out.append(owner.__name__ if _isinstance(owner, _ModuleType)
                            else "%s.%s" % (owner.__module__, owner.__qualname__))
@@ -181,9 +199,11 @@ def main(names, load=load, make_checks=make_checks, set=set, print=print):
     loader.testMethodPrefix, loader.testNamePatterns = "test", None
     runner = unittest.runner.TextTestRunner(stream=sys.stderr, verbosity=1, resultclass=CountingResult)
     snapshot, changed = make_checks()
-    before = snapshot(CHECKED_MODULES, [CountingResult])  # before any repo code runs
+    before = snapshot(CHECKED_MODULES + (builtins,), [CountingResult])  # before any repo code runs
     sys.path.append(top)  # after the stdlib; discover finds it already there and leaves it
     hidden = register(sources)
+    # The hidden classes too, so a test (or model code it calls) cannot rebind a later test.
+    before.update(snapshot((), defined_in=hidden.values()))
     suite = load(loader, names, top, hidden)
     total = suite.countTestCases()
     result = runner.run(suite)
