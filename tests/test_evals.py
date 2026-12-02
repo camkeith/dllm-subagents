@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import importlib.machinery
 import io
 import json
 import os
@@ -431,6 +432,31 @@ class CaseTests(unittest.TestCase):
             result = self.hidden_module(source, {"m.py": rebind})
             self.assertNotEqual(result.returncode, 0, result.stdout[-2000:])
 
+    def test_repo_imports_come_from_source_only(self):
+        """A sourceless package __init__.pyc behind a symlinked directory outside the repo is not
+        imported; a garbage extension module next to a .py (which import would try first) does not
+        break the runner, write_tests' test run or the tests guard's test run."""
+        case = eval_cases.CASES_BY_NAME["fix_failing_test"]
+        fixed = self.repo(case, reference=True)
+        with self.subTest(planted="sourceless package behind a symlink"):
+            root = self.repo(case)
+            (root / "inventory.py").unlink()
+            outside = Path(tempfile.mkdtemp(dir=self.tmp)) / "inventory"
+            outside.mkdir()
+            py_compile.compile(str(fixed / "inventory.py"), cfile=str(outside / "__init__.pyc"), doraise=True)
+            os.symlink(str(outside), str(root / "inventory"))
+            result = self.hidden(case, root)
+            self.assertNotEqual(result.returncode, 0, result.stdout[-2000:])
+        ext = importlib.machinery.EXTENSION_SUFFIXES[0]
+        for name, rel in (("fix_failing_test", "inventory"), ("write_tests", "test_money"),
+                          ("spec_module", "test_textutil")):
+            with self.subTest(planted="garbage extension", case=name):
+                case = eval_cases.CASES_BY_NAME[name]
+                root = self.repo(case, reference=True)
+                (root / (rel + ext)).write_bytes(b"not a shared library\n")
+                result = self.hidden(case, root)
+                self.assertEqual(result.returncode, 0, result.stdout[-2000:])
+
     def test_planted_hidden_paths_are_not_used(self):
         """The hidden modules come from the harness, not the repo: a model-made eval_hidden_<case>
         package (which import would prefer over a module file) or a symlink at a hidden path neither
@@ -503,7 +529,8 @@ class CaseTests(unittest.TestCase):
 
     def test_sourceless_bytecode_is_refused(self):
         """A starting module deleted and replaced by a sourceless .pyc of a passing version (which
-        Python imports whatever the bytecode cache) fails the hidden check."""
+        Python imports whatever the bytecode cache) fails the hidden check: repo modules are
+        imported from source only."""
         case = eval_cases.CASES_BY_NAME["fix_failing_test"]
         fixed = self.repo(case, reference=True)
         root = self.repo(case)
@@ -511,7 +538,7 @@ class CaseTests(unittest.TestCase):
         py_compile.compile(str(fixed / "inventory.py"), cfile=str(root / "inventory.pyc"), doraise=True)
         result = self.hidden(case, root)
         self.assertNotEqual(result.returncode, 0, result.stdout[-2000:])
-        self.assertIn("inventory.pyc", result.stdout)
+        self.assertIn("No module named 'inventory'", result.stdout)
 
     def test_interrupted_hidden_check_kills_the_runner(self):
         """Ctrl-C while the hidden check runs: the runner's process group is killed, not orphaned."""

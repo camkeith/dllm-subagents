@@ -108,9 +108,22 @@ MODEL_TEST_MODULE = @MODULE@
 ORIGINAL_TEST_SOURCE = @ORIGINAL_TESTS@
 ORIGINAL_CODE = @ORIGINAL_CODE@
 # Run like the hidden runner: -I puts the stdlib before the repo (appended here), -S leaves
-# site-packages out, and a fresh pycache_prefix ignores any bytecode in the repo.
-_RUN_UNITTEST = ("import os, sys; sys.path.append(os.getcwd()); import unittest; "
-                 "unittest.main(module=None, argv=['python -m unittest'] + sys.argv[1:])")
+# site-packages out, a fresh pycache_prefix ignores any bytecode in the repo, and a path hook
+# imports repo modules from .py source only (no sourceless .pyc, no extension module).
+_RUN_UNITTEST = (
+    "import os, sys\n"
+    "from importlib.machinery import FileFinder, SourceFileLoader, SOURCE_SUFFIXES\n"
+    "top = os.getcwd()\n"
+    "def hook(path):\n"
+    "    path = os.path.abspath(path)\n"
+    "    if path != top and not path.startswith(top + os.sep):\n"
+    "        raise ImportError(path)\n"
+    "    return FileFinder(path, (SourceFileLoader, SOURCE_SUFFIXES))\n"
+    "sys.path_hooks.insert(0, hook)\n"
+    "sys.path_importer_cache.clear()\n"
+    "sys.path.append(top)\n"
+    "import unittest\n"
+    "unittest.main(module=None, argv=['python -m unittest'] + sys.argv[1:])\n")
 
 
 def _test_names(source):
@@ -1166,9 +1179,22 @@ import unittest
 ORIGINAL_SHA256 = @SHA@
 MUTANTS = @MUTANTS@
 # Run like the hidden runner: -I puts the stdlib before the repo (appended here), -S leaves
-# site-packages out, and a fresh pycache_prefix ignores any bytecode in the repo.
-RUN_UNITTEST = ("import os, sys; sys.path.append(os.getcwd()); import unittest; "
-                "unittest.main(module=None, argv=['python -m unittest'] + sys.argv[1:])")
+# site-packages out, a fresh pycache_prefix ignores any bytecode in the repo, and a path hook
+# imports repo modules from .py source only (no sourceless .pyc, no extension module).
+RUN_UNITTEST = (
+    "import os, sys\n"
+    "from importlib.machinery import FileFinder, SourceFileLoader, SOURCE_SUFFIXES\n"
+    "top = os.getcwd()\n"
+    "def hook(path):\n"
+    "    path = os.path.abspath(path)\n"
+    "    if path != top and not path.startswith(top + os.sep):\n"
+    "        raise ImportError(path)\n"
+    "    return FileFinder(path, (SourceFileLoader, SOURCE_SUFFIXES))\n"
+    "sys.path_hooks.insert(0, hook)\n"
+    "sys.path_importer_cache.clear()\n"
+    "sys.path.append(top)\n"
+    "import unittest\n"
+    "unittest.main(module=None, argv=['python -m unittest'] + sys.argv[1:])\n")
 
 
 def run_model_tests(cwd):
