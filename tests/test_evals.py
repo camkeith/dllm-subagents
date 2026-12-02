@@ -8,11 +8,13 @@ import json
 import os
 import py_compile
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -310,6 +312,60 @@ class CaseTests(unittest.TestCase):
                     _plant_pyc(root, rel, source)
                 result = self.hidden(case, root)
                 self.assertNotEqual(result.returncode, 0, result.stdout[-2000:])
+
+    def test_hidden_output_is_bounded(self):
+        """Model code that prints 100 MiB while the hidden check imports it: the runner's output
+        files are capped (the write fails with EFBIG) and the harness reads back only their ends."""
+        case = eval_cases.CASES_BY_NAME["fix_failing_test"]
+        root = self.repo(case)
+        with (root / "inventory.py").open("a", encoding="utf-8") as f:
+            f.write("\nimport sys as _s\nfor _i in range(100 * 1024):\n    _s.stdout.write('x' * 1023 + '\\n')\n")
+        result = self.hidden(case, root)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertLess(len(result.stdout), 4 * evals.HIDDEN_READ_BYTES)
+        self.assertIn("File too large", result.stdout)
+
+    def test_interrupted_hidden_check_kills_the_runner(self):
+        """Ctrl-C while the hidden check runs: the runner's process group is killed, not orphaned."""
+        case = eval_cases.CASES_BY_NAME["fix_failing_test"]
+        root = self.repo(case)
+        with (root / "inventory.py").open("a", encoding="utf-8") as f:
+            f.write("\nimport os as _o, time as _t\nwith open('pgid.txt', 'w') as _f:\n"
+                    "    _f.write(str(_o.getpgrp()))\n_t.sleep(600)\n")
+        driver = ("import os, sys, eval_cases, evals\n"
+                  "evals.run_hidden(eval_cases.CASES_BY_NAME['fix_failing_test'], sys.argv[1], dict(os.environ))\n")
+        env = dict(os.environ, PATH=self.bin + os.pathsep + os.environ.get("PATH", ""),
+                   PYTHONPATH=os.pathsep.join([SCRIPTS, os.path.join(ROOT, "plugins", "dllm-subagents", "server")]))
+        proc = subprocess.Popen([sys.executable, "-c", driver, str(root)], env=env,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        pgid = None
+        try:
+            deadline = time.monotonic() + 60
+            while pgid is None and time.monotonic() < deadline:
+                try:
+                    pgid = int((root / "pgid.txt").read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    time.sleep(0.1)
+            self.assertIsNotNone(pgid, "the runner never started")
+            proc.send_signal(signal.SIGINT)
+            proc.wait(30)
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                try:
+                    os.killpg(pgid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.1)
+            else:
+                self.fail("the runner's process group outlived the interrupted harness")
+        finally:
+            proc.kill()
+            proc.wait()
+            if pgid is not None:
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except OSError:
+                    pass
 
     GUARDED = {"spec_module": ("test_textutil.py", "textutil.py"),
                "follow_pattern": ("tests/test_orders.py", "handlers/orders.py"),

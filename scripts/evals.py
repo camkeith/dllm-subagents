@@ -12,22 +12,27 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import resource
 import secrets
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from collections import OrderedDict
 from pathlib import Path
 
 import eval_cases
 import smoke
 from dllm.config import clamp_limits
+from dllm.shell import _exited, _killpg
 from dllm.tools import redact, run_env
 
 HIDDEN_RUNNER = str(Path(__file__).resolve().parent / "eval_hidden_runner.py")
 HIDDEN_TIMEOUT = 300  # write_tests alone runs the model's tests up to 4 times, 60 s each
+HIDDEN_FILE_LIMIT = 64 << 20  # RLIMIT_FSIZE for the runner: no file it writes grows past this
+HIDDEN_READ_BYTES = 64 << 10  # read back from each end of the runner's stdout, and stderr's end
 OUTPUT_TAIL_CHARS = 2000
 # Hooks and fsmonitor off: after a run, .git/config is model-controlled (as in dllm.snapshot).
 GIT_CONFIG = ["-c", "user.name=dllm-evals", "-c", "user.email=evals@example.invalid",
@@ -55,13 +60,40 @@ def changed_files(repo, env):
     return len([line for line in out.splitlines() if line.strip()])
 
 
+def _limit_file_size():
+    """Runs in the runner's process before exec (preexec_fn)."""
+    resource.setrlimit(resource.RLIMIT_FSIZE, (HIDDEN_FILE_LIMIT, HIDDEN_FILE_LIMIT))
+
+
+def _feed(pipe, data):
+    try:
+        with pipe:
+            pipe.write(data)
+    except OSError:  # the runner exited without reading it all; its exit code and output say why
+        pass
+
+
+def _read_ends(f, head, tail):
+    """Up to head bytes from the start of file f and tail bytes from its end, decoded."""
+    size = f.seek(0, os.SEEK_END)
+    f.seek(0)
+    if size <= head + tail:
+        data = f.read()
+    else:
+        data = f.read(head) + b"\n[... output cut ...]\n"
+        f.seek(size - tail)
+        data += f.read(tail)
+    return data.decode("utf-8", "replace")
+
+
 def run_hidden(case, repo, env):
     """Run the case's hidden tests in repo through the hidden runner (python3 resolved on env's PATH).
     The hidden modules' sources go to the runner on stdin and are never written into the repo, and
     the runner gets a fresh, empty bytecode cache, so no file the model left in the repo (and no
     process it left running) can stand in for them. Passes only when the runner exits 0 AND printed
-    this run's nonce, which it does only when tests ran, all passed and none was skipped.
-    Returns (passed, output)."""
+    this run's nonce, which it does only when tests ran, all passed and none was skipped. The runner
+    can write at most HIDDEN_FILE_LIMIT bytes to any file, only the ends of its output are read, and
+    its process group is always killed, even on Ctrl-C. Returns (passed, output)."""
     nonce = secrets.token_hex(16)
     sources = {rel[:-len(".py")].replace("/", "."): text for rel, text in case.hidden.files.items()}
     pycache = tempfile.mkdtemp(prefix="dllm-eval-pyc-")  # the harness's temp dir, not env's TMPDIR
@@ -69,26 +101,26 @@ def run_hidden(case, repo, env):
         with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:  # files: no pipe to hang on
             proc = subprocess.Popen(["python3", "-I", "-S", "-X", "pycache_prefix=" + pycache, HIDDEN_RUNNER]
                                     + list(case.hidden.tests), cwd=str(repo), env=env, stdin=subprocess.PIPE,
-                                    stdout=out, stderr=err, start_new_session=True)
-            try:
-                proc.stdin.write((nonce + "\n" + json.dumps(sources) + "\n").encode())
-                proc.stdin.close()
-            except OSError:  # the runner already exited; its exit code and output say why
-                pass
+                                    stdout=out, stderr=err, start_new_session=True,
+                                    preexec_fn=_limit_file_size)
             timed_out = False
             try:
-                proc.wait(HIDDEN_TIMEOUT)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-            try:  # also ends anything the tests left running in the runner's process group
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                pass
-            proc.wait()
-            out.seek(0)
-            err.seek(0)
-            stdout = out.read().decode("utf-8", "replace")
-            output = err.read().decode("utf-8", "replace") + stdout.replace(nonce, "")
+                # A thread, so a runner that does not read its input cannot block the timeout below.
+                threading.Thread(target=_feed, daemon=True, args=(
+                    proc.stdin, (nonce + "\n" + json.dumps(sources) + "\n").encode())).start()
+                deadline = time.monotonic() + HIDDEN_TIMEOUT
+                while not _exited(proc):
+                    if time.monotonic() >= deadline:
+                        timed_out = True
+                        break
+                    time.sleep(0.05)
+            finally:
+                # Also ends anything the tests left running in the group. Killed before the leader is
+                # reaped (see dllm.shell._exited), so the pgid cannot have been recycled.
+                _killpg(proc.pid)
+                proc.wait()
+            stdout = _read_ends(out, HIDDEN_READ_BYTES, HIDDEN_READ_BYTES)
+            output = _read_ends(err, 0, HIDDEN_READ_BYTES) + stdout.replace(nonce, "")
     finally:
         shutil.rmtree(pycache, ignore_errors=True)
     passed = proc.returncode == 0 and not timed_out and nonce in stdout
