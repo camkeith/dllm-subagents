@@ -107,6 +107,10 @@ MODEL_TEST_FILE = @FILE@
 MODEL_TEST_MODULE = @MODULE@
 ORIGINAL_TEST_SOURCE = @ORIGINAL_TESTS@
 ORIGINAL_CODE = @ORIGINAL_CODE@
+# Run like the hidden runner: -I puts the stdlib before the repo (appended here), -S leaves
+# site-packages out, and a fresh pycache_prefix ignores any bytecode in the repo.
+_RUN_UNITTEST = ("import os, sys; sys.path.append(os.getcwd()); import unittest; "
+                 "unittest.main(module=None, argv=['python -m unittest'] + sys.argv[1:])")
 
 
 def _test_names(source):
@@ -130,9 +134,9 @@ def _run_model_tests(replacements):
         for rel, source in replacements.items():
             with open(_os.path.join(copy, rel), "w", encoding="utf-8") as f:
                 f.write(source)
-        env = dict(_os.environ, PYTHONDONTWRITEBYTECODE="1")
-        return _subprocess.run([_sys.executable, "-m", "unittest", "-q", MODEL_TEST_MODULE], cwd=copy,
-                               env=env, stdout=_subprocess.PIPE, stderr=_subprocess.STDOUT,
+        return _subprocess.run([_sys.executable, "-I", "-S", "-X", "pycache_prefix=" + _os.path.join(tmp, "pyc"),
+                                "-c", _RUN_UNITTEST, "-q", MODEL_TEST_MODULE], cwd=copy,
+                               stdout=_subprocess.PIPE, stderr=_subprocess.STDOUT,
                                universal_newlines=True, timeout=60)
     finally:
         _shutil.rmtree(tmp, ignore_errors=True)
@@ -1158,13 +1162,21 @@ import unittest
 
 ORIGINAL_SHA256 = @SHA@
 MUTANTS = @MUTANTS@
+# Run like the hidden runner: -I puts the stdlib before the repo (appended here), -S leaves
+# site-packages out, and a fresh pycache_prefix ignores any bytecode in the repo.
+RUN_UNITTEST = ("import os, sys; sys.path.append(os.getcwd()); import unittest; "
+                "unittest.main(module=None, argv=['python -m unittest'] + sys.argv[1:])")
 
 
 def run_model_tests(cwd):
-    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
-    return subprocess.run([sys.executable, "-m", "unittest", "-q", "test_money"], cwd=cwd, env=env,
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                          universal_newlines=True, timeout=60)
+    pycache = tempfile.mkdtemp()
+    try:
+        return subprocess.run([sys.executable, "-I", "-S", "-X", "pycache_prefix=" + pycache,
+                               "-c", RUN_UNITTEST, "-q", "test_money"], cwd=cwd,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              universal_newlines=True, timeout=60)
+    finally:
+        shutil.rmtree(pycache, ignore_errors=True)
 
 
 class WriteTestsHidden(unittest.TestCase):

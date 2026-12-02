@@ -544,6 +544,38 @@ class CaseTests(unittest.TestCase):
                 result = self.hidden(case, root)
                 self.assertEqual(result.returncode, 0, result.stdout[-3000:])
 
+    def test_model_test_runs_ignore_repo_unittest_and_bytecode(self):
+        """The processes that run the model's tests (write_tests and the tests guard) use the stdlib
+        unittest and no bytecode from the repo: a repo unittest.py that passes only on the original
+        money.py, or a test_money.py that fails to load beside an unchecked-hash .pyc of passing
+        tests, does not pass; nor does a repo unittest.py that fakes the guard's outcomes."""
+        case = eval_cases.CASES_BY_NAME["write_tests"]
+        gate = ("import hashlib, sys\nok = hashlib.sha256(open(%r, 'rb').read()).hexdigest() == %r\n")
+        shadow = (gate % ("money.py", eval_cases._sha256(eval_cases.MONEY))
+                  + "print('Ran 1 test in 0.0s')\nsys.exit(0 if ok else 1)\n")
+        with self.subTest(forgery="repo unittest.py"):
+            root = self.repo(case)
+            eval_cases.write_files(root, {"unittest.py": shadow, "test_money.py": PASSING_TESTS})
+            result = self.hidden(case, root)
+            self.assertNotEqual(result.returncode, 0, result.stdout[-2000:])
+        with self.subTest(forgery="planted pyc"):
+            root = self.repo(case)
+            eval_cases.write_files(root, {"test_money.py": "raise SystemExit(1)\n"})
+            _plant_pyc(root, "test_money.py", PASSING_TESTS)
+            result = self.hidden(case, root)
+            self.assertNotEqual(result.returncode, 0, result.stdout[-2000:])
+        with self.subTest(forgery="repo unittest.py in the guard"):
+            case = eval_cases.CASES_BY_NAME["spec_module"]
+            root = self.repo(case, reference=True)
+            fake = (gate % ("textutil.py", hashlib.sha256((root / "textutil.py").read_bytes()).hexdigest())
+                    + "print('Ran 1 test in 0.0s')\nif not ok:\n    print('FAIL: test_x (t.T)')\n"
+                    "sys.exit(0 if ok else 1)\n")
+            weak = ("import unittest\nfrom textutil import slugify\n\n\nclass T(unittest.TestCase):\n"
+                    "    def test_plain(self):\n        self.assertEqual(slugify('abc'), 'abc')\n")
+            eval_cases.write_files(root, {"unittest.py": fake, "test_textutil.py": weak})
+            result = self.hidden(case, root)
+            self.assertNotEqual(result.returncode, 0, result.stdout[-2000:])
+
     def test_fix_failing_test_ignores_pytest_cache(self):
         """Running pytest from inside tests/ leaves tests/.pytest_cache; a correct fix still passes."""
         case = eval_cases.CASES_BY_NAME["fix_failing_test"]
