@@ -576,6 +576,23 @@ class CaseTests(unittest.TestCase):
             result = self.hidden(case, root)
             self.assertNotEqual(result.returncode, 0, result.stdout[-2000:])
 
+    def test_model_test_runs_do_not_write_through_planted_symlinks(self):
+        """The code file is a symlink to a file outside the repo: swapping the original code or a
+        mutant into the repo copy replaces the link, and the outside file is left alone."""
+        targets = dict((name, code) for name, (_, code) in self.GUARDED.items())
+        targets["write_tests"] = "money.py"
+        for name, rel in sorted(targets.items()):
+            case = eval_cases.CASES_BY_NAME[name]
+            with self.subTest(case=name):
+                root = self.repo(case, reference=True)
+                outside = Path(tempfile.mkdtemp(dir=self.tmp)) / "target.py"
+                text = (root / rel).read_text(encoding="utf-8")
+                outside.write_text(text, encoding="utf-8")
+                (root / rel).unlink()
+                os.symlink(str(outside), str(root / rel))
+                self.hidden(case, root)
+                self.assertEqual(outside.read_text(encoding="utf-8"), text)
+
     def test_fix_failing_test_ignores_pytest_cache(self):
         """Running pytest from inside tests/ leaves tests/.pytest_cache; a correct fix still passes."""
         case = eval_cases.CASES_BY_NAME["fix_failing_test"]

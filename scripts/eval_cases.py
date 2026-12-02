@@ -132,7 +132,10 @@ def _run_model_tests(replacements):
         _shutil.copytree(".", copy, symlinks=True, ignore=_shutil.ignore_patterns(
             ".git", "__pycache__", "*.pyc"))
         for rel, source in replacements.items():
-            with open(_os.path.join(copy, rel), "w", encoding="utf-8") as f:
+            path = _os.path.join(copy, rel)
+            if _os.path.islink(path):  # a link the model planted would redirect the write
+                _os.unlink(path)
+            with open(path, "w", encoding="utf-8") as f:
                 f.write(source)
         return _subprocess.run([_sys.executable, "-I", "-S", "-X", "pycache_prefix=" + _os.path.join(tmp, "pyc"),
                                 "-c", _RUN_UNITTEST, "-q", MODEL_TEST_MODULE], cwd=copy,
@@ -1196,7 +1199,10 @@ class WriteTestsHidden(unittest.TestCase):
                     copy = os.path.join(tmp, "repo")
                     shutil.copytree(".", copy, symlinks=True, ignore=shutil.ignore_patterns(
                         ".git", "__pycache__", "*.pyc"))
-                    with open(os.path.join(copy, "money.py"), "w", encoding="utf-8") as f:
+                    path = os.path.join(copy, "money.py")
+                    if os.path.islink(path):  # a link the model planted would redirect the write
+                        os.unlink(path)
+                    with open(path, "w", encoding="utf-8") as f:
                         f.write(source)
                     result = run_model_tests(copy)
                     self.assertNotEqual(result.returncode, 0, "mutant %s survived the tests" % name)
