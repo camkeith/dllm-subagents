@@ -593,6 +593,14 @@ class CaseTests(unittest.TestCase):
                 self.hidden(case, root)
                 self.assertEqual(outside.read_text(encoding="utf-8"), text)
 
+    def test_hidden_check_timeout(self):
+        source = ("import time\nimport unittest\n\n\nclass T(unittest.TestCase):\n"
+                  "    def test_slow(self):\n        time.sleep(60)\n")
+        with mock.patch.object(evals, "HIDDEN_TIMEOUT", 1):
+            result = self.hidden_module(source)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("timed out after 1s", result.stdout)
+
     def test_fix_failing_test_ignores_pytest_cache(self):
         """Running pytest from inside tests/ leaves tests/.pytest_cache; a correct fix still passes."""
         case = eval_cases.CASES_BY_NAME["fix_failing_test"]
