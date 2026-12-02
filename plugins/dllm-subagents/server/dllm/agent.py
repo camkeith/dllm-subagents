@@ -20,7 +20,8 @@ from .config import Limits
 from .llm import DeadlineReached, LLMError
 from .prompts import SYSTEM_PROMPT
 from .shell import run_command, truncate_middle
-from .tools import TOOL_SCHEMAS, ToolContext, ToolError, resolve_in_workdir, run_tool, scrub_cuts
+from .tools import (TOOL_SCHEMAS, ToolContext, ToolError, file_problem, resolve_in_workdir, run_tool,
+                    scrub_cuts)
 from .tools import redact as _redact
 
 TOOL_RESULT_MAX_CHARS = 30_000
@@ -68,17 +69,33 @@ class _Stop(Exception):
         self.check_cut = check_cut  # the run's time limit cut the check short: not a check failure
 
 
-def _landed(workdir: Path, name: str, args: dict) -> bool:
-    """Whether a failed edit's or write's change is in its file now: a later call or a bash
-    command redid it, or it was already there. Line endings are not compared."""
+def _file_bytes(workdir: Path, path: object) -> Optional[bytes]:
+    """The file's bytes, or None when the file tools would not read it (missing, outside the
+    workdir, a FIFO, over the size limit, or a path os calls reject, such as one with a NUL)."""
     try:
-        text = resolve_in_workdir(workdir, args["path"]).read_bytes().decode("utf-8")
-    except (KeyError, TypeError, ToolError, OSError, UnicodeDecodeError):
+        target = resolve_in_workdir(workdir, path)
+        return None if file_problem(target) else target.read_bytes()
+    except (TypeError, ValueError, ToolError, OSError):
+        return None
+
+
+def _landed(workdir: Path, name: str, args: dict, at_failure: Optional[bytes]) -> bool:
+    """Whether a failed edit's or write's change is in its file now. at_failure is the file's
+    bytes when the call failed: an edit counts only if the file changed since, because an
+    unchanged file cannot tell a redone edit from one whose old_text never matched (a failed
+    deletion leaves old_text absent too). Line endings are not compared."""
+    data = _file_bytes(workdir, args.get("path"))
+    if data is None:
         return False
-    text = text.replace("\r\n", "\n")
+    try:
+        text = data.decode("utf-8").replace("\r\n", "\n")
+    except UnicodeDecodeError:
+        return False
     if name == "write":
         content = args.get("content")
         return isinstance(content, str) and text == content.replace("\r\n", "\n")
+    if data == at_failure:
+        return False
     edits = args.get("edits")
     if not isinstance(edits, list) or not edits:
         return False
@@ -138,7 +155,8 @@ class Agent:
         self.check: Optional[CheckResult] = None
         self.summary = ""
         self._format_errors = 0
-        self._failed_calls: List[Tuple[str, dict]] = []  # edits and writes that failed (name, args)
+        # edits and writes that failed: (name, args, the file's bytes at that moment)
+        self._failed_calls: List[Tuple[str, dict, Optional[bytes]]] = []
         self._start = 0.0
         self._status = "running"
 
@@ -236,7 +254,7 @@ class Agent:
         bad_format = False
         pending_stop: Optional[_Stop] = None
         finished = False
-        failed: List[Tuple[str, dict]] = []  # this response's failed edits and writes
+        failed: List[Tuple[str, dict, Optional[bytes]]] = []  # this response's failed edits and writes
         unchecked = False  # a failed call whose change cannot be looked for: malformed, no path, unknown tool
         skip_message = "This call was not run: finish was already called in this response."
         for i, call in enumerate(calls):
@@ -257,7 +275,7 @@ class Agent:
                     raise ValueError("expected a JSON object")
             except ValueError as exc:
                 bad_format = True
-                unchecked = unchecked or call.name in MUTATING_TOOLS
+                unchecked = unchecked or call.name in MUTATING_TOOLS or call.name not in KNOWN_TOOLS
                 self._progress("%s: invalid arguments" % call.name)
                 self._tool_message(call.id, "Error: invalid JSON arguments: %s" % exc)
                 continue
@@ -277,8 +295,9 @@ class Agent:
                 output, ok = self._run_tool(call.name, args)
                 if call.name in MUTATING_TOOLS and not ok:
                     if isinstance(args.get("path"), str) and args["path"]:
-                        failed.append((call.name, args))
-                        self._failed_calls.append((call.name, args))
+                        entry = (call.name, args, _file_bytes(self.ctx.workdir, args["path"]))
+                        failed.append(entry)
+                        self._failed_calls.append(entry)
                     else:
                         unchecked = True
                 elif call.name not in KNOWN_TOOLS:
@@ -374,8 +393,8 @@ class Agent:
         self._status = status
         self._save()
         summary = self.summary
-        missing = sorted({os.path.normpath(args["path"]) for name, args in self._failed_calls
-                          if not _landed(self.ctx.workdir, name, args)})
+        missing = sorted({os.path.normpath(f[1]["path"]) for f in self._failed_calls
+                          if not _landed(self.ctx.workdir, *f)})
         if summary and missing:
             # The summary is the model's word; say which files lack a change it tried to make.
             summary += UNRESOLVED_NOTE % ", ".join(self._scrub(p) for p in missing)

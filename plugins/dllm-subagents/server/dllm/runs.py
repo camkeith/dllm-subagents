@@ -70,7 +70,8 @@ class RunRecord:
     error: Optional[str] = None
     nested: List[str] = field(default_factory=list)  # untracked nested git repositories, not snapshotted
     # Filter driver settings at before-time (snapshot.filter_config): the only ones snapshots and
-    # undo run, so a driver the run adds or changes never does. Older records lack it: none run.
+    # undo run, so a driver command the run adds or changes never does (a pinned driver still reads
+    # files and config the run can change). Older records lack it: none run.
     filters: Dict[str, str] = field(default_factory=dict)
 
     def save(self, path: Path) -> None:
@@ -84,6 +85,10 @@ class RunRecord:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise ValueError("run record is not a JSON object")
+        filters = data.get("filters", {})
+        if not (isinstance(filters, dict) and all(
+                isinstance(k, str) and isinstance(v, str) for k, v in filters.items())):
+            raise ValueError("run record has malformed filters")  # undo runs them as commands
         known = {f.name for f in fields(cls)}
         return cls(**{k: v for k, v in data.items() if k in known})
 

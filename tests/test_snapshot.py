@@ -655,8 +655,7 @@ class SnapshotTests(unittest.TestCase):
         real = subprocess.run
 
         def spy(*args, **kwargs):
-            if "config" not in args[0]:  # skip the filter-driver lookup each _git makes first
-                seen.append(kwargs)
+            seen.append(kwargs)
             return real(*args, **kwargs)
 
         with mock.patch.object(subprocess, "run", spy):

@@ -697,6 +697,26 @@ class RunsTest(unittest.TestCase):
         m2.undo(rid)
         self.assertEqual((self.repo / "f.dat").read_text(), "hello\n")
 
+    def test_undo_refuses_a_record_with_malformed_filters(self):
+        # Undo runs a record's filters as git config, so a bad shape is refused, not half-used.
+        m = self.manager([write("new.txt"), finish()])
+        rid = m.start("t", workdir=str(self.repo))
+        self.assertEqual(m.wait(rid, 20)["status"], "done")
+        m.shutdown()
+        path = self.runs_path / (rid + ".json")
+        data = json.loads(path.read_text())
+        for bad in (["filter.x.clean"], {"filter.x.clean": None}, {"filter.x.clean": 1}):
+            with self.subTest(bad=bad):
+                path.write_text(json.dumps(dict(data, filters=bad)))
+                m2 = RunManager(settings(), client_factory=lambda p, k, mo: FakeClient([]))
+                self.addCleanup(m2.shutdown)
+                with self.assertRaisesRegex(RunError, "malformed filters"):
+                    m2.undo(rid)
+        self.assertTrue((self.repo / "new.txt").exists())
+        data.pop("filters")  # an older record: no filters, none run
+        path.write_text(json.dumps(data))
+        self.assertEqual(RunRecord.load(path).filters, {})
+
     def test_undo_after_restart(self):
         m = self.manager([write("new.txt"), finish()])
         rid = m.start("t", workdir=str(self.repo))
