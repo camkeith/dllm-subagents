@@ -10,6 +10,7 @@ cases fail (it is a measurement tool); exits 1 only for setup errors.
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import os
 import secrets
@@ -80,13 +81,23 @@ def _read_ends(f, head, tail):
     return data.decode("utf-8", "replace")
 
 
+def hidden_test_ids(sources):
+    """module.Class.method for each test* method of each top-level class in the hidden sources
+    (name -> source): the tests that must succeed for the hidden check to pass."""
+    return ["%s.%s.%s" % (name, node.name, item.name)
+            for name, source in sorted(sources.items()) for node in ast.parse(source).body
+            if isinstance(node, ast.ClassDef) for item in node.body
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name.startswith("test")]
+
+
 def run_hidden(case, repo, env):
     """Run the case's hidden tests in repo through the hidden runner, started with this interpreter
     (sys.executable, an absolute path), so no python3 the model put on env's PATH can stand in for it.
     The hidden modules' sources go to the runner on stdin and are never written into the repo, and
     the runner gets a fresh, empty bytecode cache, so no file the model left in the repo (and no
     process it left running) can stand in for them. Passes only when the runner exits 0 AND printed
-    this run's nonce, which it does only when tests ran, all passed and none was skipped. The runner
+    this run's nonce, which it does only when tests ran, all passed (every hidden test among them)
+    and none was skipped. The runner
     caps every file it writes (its FILE_LIMIT), only the ends of its output are read, and
     its process group is always killed, even on Ctrl-C. Returns (passed, output)."""
     nonce = secrets.token_hex(16)
@@ -101,7 +112,8 @@ def run_hidden(case, repo, env):
             try:
                 # A thread, so a runner that does not read its input cannot block the timeout below.
                 threading.Thread(target=_feed, daemon=True, args=(
-                    proc.stdin, (nonce + "\n" + json.dumps(sources) + "\n").encode())).start()
+                    proc.stdin, (nonce + "\n" + json.dumps(sources) + "\n"
+                                 + json.dumps(hidden_test_ids(sources)) + "\n").encode())).start()
                 deadline = time.monotonic() + HIDDEN_TIMEOUT
                 while not _exited(proc):
                     if time.monotonic() >= deadline:

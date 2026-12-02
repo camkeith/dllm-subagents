@@ -357,6 +357,33 @@ class CaseTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0, result.stdout[-2000:])
                 self.assertIn("test_bad", result.stdout)
 
+    def forged(self, name, patch, rel="inventory.py", reference=False):
+        """The hidden check's result for the case's starting files (or reference) with patch
+        appended to rel."""
+        case = eval_cases.CASES_BY_NAME[name]
+        root = self.repo(case, reference=reference)
+        with (root / rel).open("a", encoding="utf-8") as f:
+            f.write("\n" + patch)
+        return self.hidden(case, root)
+
+    def test_hidden_tests_are_what_gets_graded(self):
+        """Model code that swaps the hidden module in sys.modules for a stand-in with one passing
+        test, or narrows the hidden module's suite with load_tests, does not pass: every expected
+        hidden test id must succeed."""
+        swap = ("import sys as _s, types as _t, unittest as _u\n_m = _t.ModuleType('stand_in')\n\n\n"
+                "class _T(_u.TestCase):\n    def test_ok(self):\n        pass\n\n\n_m._T = _T\n"
+                "for _n in ('eval_hidden_fix_failing_test', 'tests.test_inventory'):\n"
+                "    _s.modules[_n] = _m\nimport tests as _tp\n_tp.test_inventory = _m\n")
+        result = self.forged("fix_failing_test", swap)
+        self.assertNotEqual(result.returncode, 0, result.stdout[-2000:])
+        source = ("import unittest\n\nimport m\n\n\nclass T(unittest.TestCase):\n"
+                  "    def test_good(self):\n        pass\n\n    def test_bad(self):\n        self.fail('bad')\n")
+        narrow = ("import sys\n\n\ndef _load_tests(loader, tests, pattern):\n"
+                  "    return loader.suiteClass([t for s in tests for t in s if t.id().endswith('test_good')])\n\n\n"
+                  "sys.modules['eval_hidden_t'].load_tests = _load_tests\n")
+        result = self.hidden_module(source, {"m.py": narrow})
+        self.assertNotEqual(result.returncode, 0, result.stdout[-2000:])
+
     def test_planted_hidden_paths_are_not_used(self):
         """The hidden modules come from the harness, not the repo: a model-made eval_hidden_<case>
         package (which import would prefer over a module file) or a symlink at a hidden path neither

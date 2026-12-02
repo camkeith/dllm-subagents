@@ -2,13 +2,16 @@
 
 Usage: PYTHON -I -S -X pycache_prefix=EMPTY_DIR eval_hidden_runner.py NAME [NAME ...] < input
 
-The input is two lines: a nonce, then a JSON object mapping each hidden module name to its source.
-The runner reads both before any repo code runs and registers the hidden modules from memory, so
-no hidden file is ever written into the repo. Each NAME is a test module or test name (as for
-`python3 -m unittest NAME`), or discover:DIR for `python3 -m unittest discover -s DIR -t .`.
+The input is three lines: a nonce, a JSON object mapping each hidden module name to its source,
+and a JSON list of the hidden tests' ids. The runner reads them before any repo code runs and
+registers the hidden modules from memory, so no hidden file is ever written into the repo. Each
+NAME is a hidden module (loaded from the module object the runner made, never through
+sys.modules), a repo test module or test name (as for `python3 -m unittest NAME`), or discover:DIR
+for `python3 -m unittest discover -s DIR -t .`.
 
 The runner prints the nonce to stdout only when its own result class counted a success for every
-test it loaded (at least one), with no failure, error or skip, and no function, method, class or
+test it loaded (at least one) and for every expected hidden test id, with no failure, error or
+skip, and no function, method, class or
 other descriptor in unittest's modules, their classes or that result class was changed during the
 run. So model code that exits with status 0, raises SkipTest, or patches unittest's classes or
 module functions while being imported does not pass; plain data such as `TestCase.maxDiff = None`
@@ -44,6 +47,7 @@ class CountingResult(unittest.TextTestResult):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.ran = self.successes = self.skips = self.problems = 0
+        self.passed_ids = set()
 
     def startTest(self, test):
         self.ran += 1
@@ -51,6 +55,7 @@ class CountingResult(unittest.TextTestResult):
 
     def addSuccess(self, test):
         self.successes += 1
+        self.passed_ids.add(test.id())
         super().addSuccess(test)
 
     def addError(self, test, err):
@@ -122,18 +127,25 @@ def sourceless_bytecode(top):
 
 
 def register(sources):
-    """Make each hidden module importable by name, from its source, without a file on disk."""
+    """Make each hidden module importable by name, from its source, without a file on disk.
+    Returns {name: module}: the hidden tests are loaded from these objects, so model code that
+    replaces a module in sys.modules cannot change what is graded."""
+    hidden = {}
     for name, source in sorted(sources.items()):
         mod = types.ModuleType(name)
         mod.__file__ = "<hidden>/" + name + ".py"
         sys.modules[name] = mod
+        hidden[name] = mod
         exec(compile(source, mod.__file__, "exec"), mod.__dict__)
+    return hidden
 
 
-def load(loader, names, top):
+def load(loader, names, top, hidden):
     suite = unittest.TestSuite()
     for name in names:
-        if name.startswith("discover:"):
+        if name in hidden:
+            suite.addTest(loader.loadTestsFromModule(hidden[name]))
+        elif name.startswith("discover:"):
             suite.addTest(loader.discover(name[len("discover:"):], top_level_dir=top))
         else:
             suite.addTest(loader.loadTestsFromName(name))
@@ -144,6 +156,7 @@ def main(names):
     resource.setrlimit(resource.RLIMIT_FSIZE, (FILE_LIMIT, FILE_LIMIT))
     nonce = sys.stdin.readline().strip()
     sources = json.loads(sys.stdin.readline() or "{}")
+    expected = json.loads(sys.stdin.readline() or "[]")
     if not nonce or not names:
         print("usage: eval_hidden_runner.py NAME [NAME ...] < input", file=sys.stderr)
         return 2
@@ -159,8 +172,8 @@ def main(names):
     runner = unittest.runner.TextTestRunner(stream=sys.stderr, verbosity=1, resultclass=CountingResult)
     before = snapshot()  # before any repo code runs
     sys.path.append(top)  # after the stdlib; discover finds it already there and leaves it
-    register(sources)
-    suite = load(loader, names, top)
+    hidden = register(sources)
+    suite = load(loader, names, top, hidden)
     total = suite.countTestCases()
     result = runner.run(suite)
     patched = changed(before)
@@ -168,7 +181,8 @@ def main(names):
         print("hidden check refused: unittest changed during the run: %s" % ", ".join(patched),
               file=sys.stderr)
         return 1
-    if 0 < result.ran == result.successes == total and result.problems == 0 and result.skips == 0:
+    if (0 < result.ran == result.successes == total and result.problems == 0 and result.skips == 0
+            and expected and set(expected) <= result.passed_ids):
         sys.stdout.write(nonce + "\n")
         sys.stdout.flush()
         return 0
