@@ -256,6 +256,32 @@ class CaseTests(unittest.TestCase):
                     result = self.hidden(case, root)
                     self.assertNotEqual(result.returncode, 0, result.stdout[-2000:])
 
+    def test_patching_unittest_does_not_pass_hidden_check(self):
+        """Model code that patches unittest's result or test case classes while the hidden check
+        imports it does not pass the starting files. (write_tests is left out: its hidden check
+        imports no model code into the runner.)"""
+        patches = {
+            "result": ("import unittest.result as _r\n_r.TestResult.wasSuccessful = lambda self: True\n"
+                       "_r.TestResult.addFailure = lambda self, test, err: None\n"
+                       "_r.TestResult.addError = lambda self, test, err: None\n"),
+            "run": ("import unittest as _u\n\n\ndef _run(self, result=None):\n    result.startTest(self)\n"
+                    "    result.addSuccess(self)\n    result.stopTest(self)\n\n\n_u.TestCase.run = _run\n"),
+        }
+        for case in eval_cases.CASES:
+            if case.name == "write_tests":
+                continue
+            for label, patch in patches.items():
+                with self.subTest(case=case.name, patch=label):
+                    root = self.repo(case)
+                    if case.name == "spec_module":
+                        eval_cases.write_files(root, {"textutil.py": eval_cases.SPEC_STUB})
+                    for path in root.rglob("*.py"):
+                        if not path.name.startswith("test"):
+                            with path.open("a", encoding="utf-8") as f:
+                                f.write("\n" + patch)
+                    result = self.hidden(case, root)
+                    self.assertNotEqual(result.returncode, 0, result.stdout[-2000:])
+
     def test_repo_modules_cannot_shadow_the_stdlib(self):
         """The hidden runner puts the repo after the stdlib: a repo unittest.py or types.py that
         exits 0 is never imported, so the result is the real one either way."""
