@@ -63,18 +63,33 @@ def _base_env() -> Dict[str, str]:
     }
 
 
-def _filter_overrides(repo: Path, base: Dict[str, str]) -> Dict[str, str]:
-    """Environment config that blanks every filter driver git's config defines.
+_FILTER_VARS = ("clean", "smudge", "process", "required")
+_MIN_GIT = (2, 31)  # GIT_CONFIG_COUNT, which the filter pinning needs
+_git_checked = False
 
-    The subagent can write .git/config and .gitattributes, so a clean, smudge or process command
-    it defines would otherwise run inside snapshot and undo (git add and git apply run filters).
-    Git skips an empty filter command; required is turned off so skipping is not an error. The
-    overrides go in GIT_CONFIG_KEY_n/VALUE_n because a driver name may contain '=', which -c
-    cannot express.
-    """
+
+def _check_git_version(base: Dict[str, str]) -> None:
+    """Raise SnapshotError if git is older than _MIN_GIT (checked once per process)."""
+    global _git_checked
+    if _git_checked:
+        return
+    try:
+        out = subprocess.run(["git", "version"], env=base, capture_output=True,
+                             stdin=subprocess.DEVNULL, timeout=_TIMEOUT).stdout.decode("utf-8", "replace")
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise SnapshotError("could not run git: %s" % exc)
+    m = re.match(r"git version (\d+)\.(\d+)", out)
+    if not m or (int(m.group(1)), int(m.group(2))) < _MIN_GIT:
+        raise SnapshotError("git %d.%d or newer is needed; found %s"
+                            % (_MIN_GIT + ((out.strip() or "no version"),)))
+    _git_checked = True
+
+
+def _read_filters(repo: Path, base: Dict[str, str]) -> Dict[str, str]:
+    """Every filter.<driver>.<var> setting git's config defines now, name to value (last one wins)."""
     try:
         proc = subprocess.run(
-            ["git", "config", "-z", "--name-only", "--get-regexp", r"^filter\."], cwd=str(repo),
+            ["git", "config", "-z", "--get-regexp", r"^filter\."], cwd=str(repo),
             env=base, capture_output=True, stdin=subprocess.DEVNULL, timeout=_TIMEOUT,
         )
     except subprocess.TimeoutExpired:
@@ -83,12 +98,42 @@ def _filter_overrides(repo: Path, base: Dict[str, str]) -> Dict[str, str]:
         raise SnapshotError("could not run git: %s" % exc)
     if proc.returncode not in (0, 1):  # 1: no filter configured
         raise SnapshotError("git config failed: %s" % proc.stderr.decode("utf-8", "replace").strip())
-    keys = proc.stdout.decode("utf-8", "surrogateescape").split("\0")
-    names = sorted({k[len("filter."):k.rindex(".")] for k in keys if k.count(".") >= 2})
-    pairs = []
-    for name in names:
-        pairs += [("filter.%s.%s" % (name, var), "") for var in ("clean", "smudge", "process")]
-        pairs.append(("filter.%s.required" % name, "false"))
+    out: Dict[str, str] = {}
+    for entry in proc.stdout.decode("utf-8", "surrogateescape").split("\0"):
+        key, newline, value = entry.partition("\n")
+        if key.count(".") >= 2:
+            out[key] = value if newline else "true"  # a key with no value is a boolean true
+    return out
+
+
+def filter_config(repo: Path) -> Dict[str, str]:
+    """The filter driver settings in effect now, to pin before a run (see _filter_env)."""
+    repo = repo_root(repo)
+    return {k: v for k, v in _read_filters(repo, _base_env()).items()
+            if k.rsplit(".", 1)[1] in _FILTER_VARS}
+
+
+def _filter_env(repo: Path, pinned: Optional[Dict[str, str]]) -> Dict[str, str]:
+    """Environment config that sets every filter driver back to its `pinned` settings.
+
+    The subagent can write .git/config and .gitattributes, so a clean, smudge or process command
+    it adds or changes would otherwise run inside snapshot and undo (git add and git apply run
+    filters). Drivers the user had before the run (git-lfs, say) keep working, so undo restores
+    their files exactly. Every setting is put back to its pinned value; one missing from
+    `pinned` (all of them when it is None) is blanked. An empty command fails to run, so a
+    driver that was not pinned also gets required=false: git then stores the file unfiltered.
+    The settings go in GIT_CONFIG_KEY_n/VALUE_n because a driver name may contain '=', which -c
+    cannot express.
+    """
+    base = _base_env()
+    _check_git_version(base)
+    pinned = pinned or {}
+    current = [k for k in _read_filters(repo, base) if k.rsplit(".", 1)[1] in _FILTER_VARS]
+    pairs = [(k, pinned.get(k, "false" if k.endswith(".required") else ""))
+             for k in sorted(set(current) | set(pinned))]
+    pinned_drivers = {k.rsplit(".", 1)[0] for k in pinned}
+    new_drivers = {k.rsplit(".", 1)[0] for k in current} - pinned_drivers
+    pairs += [(d + ".required", "false") for d in sorted(new_drivers)]
     if not pairs:
         return {}
     out = {"GIT_CONFIG_COUNT": str(len(pairs))}
@@ -98,15 +143,16 @@ def _filter_overrides(repo: Path, base: Dict[str, str]) -> Dict[str, str]:
     return out
 
 
-def _command(
-    args: List[str], env: Optional[Dict[str, str]], repo: Optional[Path] = None
-) -> Tuple[List[str], Dict[str, str]]:
+def _command(args: List[str], env: Optional[Dict[str, str]]) -> Tuple[List[str], Dict[str, str]]:
     cmd = ["git", "-c", "core.quotepath=false", "-c", "core.hooksPath=/dev/null",
            "-c", "core.fsmonitor=false"] + list(args)
     full_env = _base_env()
-    if repo is not None:
-        full_env.update(_filter_overrides(repo, full_env))
     full_env["GIT_OPTIONAL_LOCKS"] = "0"
+    # A missing object must not start a fetch: a promisor remote's transport (core.sshCommand,
+    # a remote helper) comes from repo config the subagent can write. GIT_NO_LAZY_FETCH needs
+    # git 2.44; an empty protocol allow-list stops the transport on older git.
+    full_env["GIT_NO_LAZY_FETCH"] = "1"
+    full_env["GIT_ALLOW_PROTOCOL"] = ""
     if env:
         full_env.update(env)
     return cmd, full_env
@@ -132,7 +178,7 @@ def _git(
     input: Optional[bytes] = None,
     ok_codes: Sequence[int] = (0,),
 ) -> bytes:
-    cmd, full_env = _command(args, env, repo)
+    cmd, full_env = _command(args, env)
     stdin = {"input": input} if input is not None else {"stdin": subprocess.DEVNULL}
     try:
         proc = subprocess.run(
@@ -153,7 +199,7 @@ def _git_head(repo: Path, args: List[str], max_chars: int) -> Tuple[str, bool]:
 
     Reads incrementally and stops git once past the limit, so a huge patch is never read whole.
     """
-    cmd, full_env = _command(args, None, repo)
+    cmd, full_env = _command(args, None)
     with tempfile.TemporaryFile() as err:  # a file, so a chatty stderr cannot block git
         try:
             proc = subprocess.Popen(cmd, cwd=str(repo), env=full_env, stdin=subprocess.DEVNULL,
@@ -364,7 +410,8 @@ def _restore_nested_entries(repo: Path, env: Dict[str, str], keep_from: str, nes
 
 
 def take_snapshot(
-    repo: Path, exclude: Sequence[str] = (), keep_from: Optional[str] = None
+    repo: Path, exclude: Sequence[str] = (), keep_from: Optional[str] = None,
+    filters: Optional[Dict[str, str]] = None,
 ) -> Tuple[str, List[str]]:
     """Tree SHA of the whole working tree (tracked plus untracked, non-ignored), and the untracked
     nested git repositories left out of it (directories, ending with '/').
@@ -373,6 +420,8 @@ def take_snapshot(
     ignore-rule edits made during a run cannot pull previously ignored files into the tree.
     `keep_from` is the before tree: its files that the run's ignore-rule edits would drop are
     kept, so that ignoring a file is not reported as deleting it.
+    `filters` is filter_config from before the run: only those filter drivers run (all are off
+    when it is None).
     """
     repo = repo_root(repo)
     tmpdir = tempfile.mkdtemp(prefix="dllm-index-")
@@ -381,7 +430,7 @@ def take_snapshot(
         real = git_path(repo, "index")
         if real.exists():
             shutil.copy2(str(real), index)  # keep mtime so racy-clean entries are re-hashed
-        env = {"GIT_INDEX_FILE": index}
+        env = dict(_filter_env(repo, filters), GIT_INDEX_FILE=index)  # every call below uses env
         _clear_assume_unchanged(repo, env)
         found = _nested_repos(repo, env)
         nested = [p for p in found if not _protected(p, exclude)]
@@ -438,9 +487,10 @@ def take_snapshot(
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
-def snapshot_tree(repo: Path, exclude: Sequence[str] = (), keep_from: Optional[str] = None) -> str:
+def snapshot_tree(repo: Path, exclude: Sequence[str] = (), keep_from: Optional[str] = None,
+                  filters: Optional[Dict[str, str]] = None) -> str:
     """The tree SHA of take_snapshot."""
-    return take_snapshot(repo, exclude, keep_from)[0]
+    return take_snapshot(repo, exclude, keep_from, filters)[0]
 
 
 _TREE_DIFF = ["diff-tree", "-r", "--no-renames"]
@@ -504,10 +554,13 @@ def _trees_exist(repo: Path, shas: Sequence[str]) -> bool:
     return not any(line.endswith(" missing") for line in out.decode("utf-8", "replace").splitlines())
 
 
-def undo(repo: Path, before: str, after: str, protect: Sequence[str] = ()) -> None:
+def undo(repo: Path, before: str, after: str, protect: Sequence[str] = (),
+         filters: Optional[Dict[str, str]] = None) -> None:
+    """Apply the reverse of before..after to the working tree; `filters` as in take_snapshot."""
     if before == after:
         return
     repo = repo_root(repo)
+    filter_env = _filter_env(repo, filters)
     if not _trees_exist(repo, (before, after)):
         raise SnapshotError("the run's snapshots were pruned by git gc; undo is no longer possible")
     if protect:
@@ -524,7 +577,7 @@ def undo(repo: Path, before: str, after: str, protect: Sequence[str] = ()) -> No
     if not patch:
         raise SnapshotError("cannot undo: trees differ but git produced an empty reverse patch")
     try:
-        _git(repo, _APPLY + ["--check"], input=patch)
+        _git(repo, _APPLY + ["--check"], env=filter_env, input=patch)
     except SnapshotError as exc:
         text = str(exc)
         prefix = "git apply failed: "  # added by _git in front of git's first line
@@ -546,7 +599,7 @@ def undo(repo: Path, before: str, after: str, protect: Sequence[str] = ()) -> No
     try:
         saved, created_dirs = _back_up(repo, names, backup_dir)
         try:
-            _git(repo, _APPLY, input=patch)
+            _git(repo, _APPLY, env=filter_env, input=patch)
         except SnapshotError as exc:
             try:
                 _roll_back(saved, created_dirs)

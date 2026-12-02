@@ -194,6 +194,71 @@ class SnapshotTests(unittest.TestCase):
         for marker in markers:
             self.assertFalse(marker.exists(), "a repo filter ran: %s" % marker.name)
 
+    def test_pinned_filters_run_and_a_redefined_driver_does_not(self):
+        # The user's own driver (git-lfs, say) existed before the run: snapshots and undo keep
+        # using it, so undo restores the file exactly. The run redefines it; that never runs.
+        repo = make_repo(self.tmp)
+        run_git(repo, "config", "filter.up.clean", "tr a-z A-Z")
+        run_git(repo, "config", "filter.up.smudge", "tr A-Z a-z")
+        run_git(repo, "config", "filter.up.required", "true")
+        (repo / ".gitattributes").write_text("*.dat filter=up\n")
+        (repo / "f.dat").write_text("hello\n")
+        run_git(repo, "add", "-A")
+        run_git(repo, "commit", "-qm", "lfs-like")
+        run_git(repo, "status")  # refresh the index, as the user's own git would
+        filters = snap.filter_config(repo)
+        self.assertEqual(filters["filter.up.clean"], "tr a-z A-Z")
+        before = snapshot_tree(repo, filters=filters)
+        marker = self._plant_filters(repo, "up")  # the run rewrites the driver
+        (repo / ".gitattributes").write_text("*.dat filter=up\n*.txt filter=up\n")
+        (repo / "f.dat").write_text("world\n")
+        after = snapshot_tree(repo, keep_from=before, filters=filters)
+        self.assertEqual(run_git(repo, "cat-file", "-p", after + ":f.dat"), b"WORLD\n")
+        _, text, _ = diff_trees(repo, before, after)
+        self.assertIn("-HELLO\n+WORLD", text)
+        undo(repo, before, after, filters=filters)
+        self.assertEqual((repo / "f.dat").read_text(), "hello\n")
+        self.assertFalse(marker.exists(), "a redefined filter ran")
+
+    def test_old_git_is_refused(self):
+        old = subprocess.CompletedProcess([], 0, stdout=b"git version 2.30.2\n", stderr=b"")
+        with mock.patch.object(snap, "_git_checked", False), \
+                mock.patch("dllm.snapshot.subprocess.run", return_value=old):
+            with self.assertRaises(SnapshotError) as cm:
+                snap._check_git_version({})
+        self.assertIn("git 2.31 or newer is needed; found git version 2.30.2", str(cm.exception))
+
+    def _plant_lazy_fetch(self, repo, blob):
+        """What the subagent's bash can do: make the repo a partial clone whose promisor remote's
+        transport runs a command, then delete a blob so git tries to fetch it."""
+        marker = Path(self.tmp) / "lazy-fetch-ran"
+        run_git(repo, "config", "core.repositoryformatversion", "1")
+        run_git(repo, "config", "extensions.partialClone", "origin")
+        run_git(repo, "config", "remote.origin.promisor", "true")
+        run_git(repo, "config", "remote.origin.url", "ssh://example.invalid/x")
+        run_git(repo, "config", "core.sshCommand", "touch '%s'; false" % marker)
+        obj = repo / ".git" / "objects" / blob[:2] / blob[2:]
+        obj.chmod(0o644)
+        obj.unlink()
+        return marker
+
+    def test_diff_and_undo_never_lazy_fetch(self):
+        for step in ("diff", "undo"):
+            with self.subTest(step=step):
+                tmp = tempfile.mkdtemp(dir=self.tmp)
+                repo = make_repo(tmp)
+                blob = run_git(repo, "rev-parse", "HEAD:a.txt").decode().strip()
+                before = snapshot_tree(repo)
+                (repo / "a.txt").write_text("two\n")
+                after = snapshot_tree(repo, keep_from=before)
+                marker = self._plant_lazy_fetch(repo, blob)
+                with self.assertRaises(SnapshotError):  # the blob is gone either way
+                    if step == "diff":
+                        diff_trees(repo, before, after)
+                    else:
+                        undo(repo, before, after)
+                self.assertFalse(marker.exists(), "a lazy fetch ran the repo's ssh command")
+
     def test_git_env_drops_secret_looking_variables(self):
         with mock.patch.dict(os.environ, {"GH_TOKEN": "ghp_" + "x" * 36, "MY_SERVICE_PASSWORD": "p" * 12}):
             _, env = snap._command(["status"], None)

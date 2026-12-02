@@ -14,19 +14,19 @@ import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, List, Optional, Sequence, Tuple
 
 from .config import Limits
 from .llm import DeadlineReached, LLMError
 from .prompts import SYSTEM_PROMPT
 from .shell import run_command, truncate_middle
-from .tools import TOOL_SCHEMAS, ToolContext, ToolError, run_tool, scrub_cuts
+from .tools import TOOL_SCHEMAS, ToolContext, ToolError, resolve_in_workdir, run_tool, scrub_cuts
 from .tools import redact as _redact
 
 TOOL_RESULT_MAX_CHARS = 30_000
 MUTATING_TOOLS = ("edit", "write")  # a failed call to one of these blocks a finish in the same response
 KNOWN_TOOLS = frozenset(t["function"]["name"] for t in TOOL_SCHEMAS)
-UNRESOLVED_NOTE = "\n\n[harness] These edits or writes failed and were not redone: %s"
+UNRESOLVED_NOTE = "\n\n[harness] These files lack the change of an edit or write that failed: %s"
 CHECK_TAIL_CHARS = 4_000
 
 FORMAT_ERROR_MESSAGE = (
@@ -68,9 +68,29 @@ class _Stop(Exception):
         self.check_cut = check_cut  # the run's time limit cut the check short: not a check failure
 
 
-def _path_key(path) -> str:
-    """A tool call's path argument, normalized so 'a.py' and './a.py' match."""
-    return os.path.normpath(path) if isinstance(path, str) and path else "(no path)"
+def _landed(workdir: Path, name: str, args: dict) -> bool:
+    """Whether a failed edit's or write's change is in its file now: a later call or a bash
+    command redid it, or it was already there. Line endings are not compared."""
+    try:
+        text = resolve_in_workdir(workdir, args["path"]).read_bytes().decode("utf-8")
+    except (KeyError, TypeError, ToolError, OSError, UnicodeDecodeError):
+        return False
+    text = text.replace("\r\n", "\n")
+    if name == "write":
+        content = args.get("content")
+        return isinstance(content, str) and text == content.replace("\r\n", "\n")
+    edits = args.get("edits")
+    if not isinstance(edits, list) or not edits:
+        return False
+    for edit in edits:
+        old = edit.get("old_text") if isinstance(edit, dict) else None
+        new = edit.get("new_text") if isinstance(edit, dict) else None
+        if not isinstance(old, str) or not isinstance(new, str):
+            return False
+        old, new = old.replace("\r\n", "\n"), new.replace("\r\n", "\n")
+        if (new and new not in text) or (old and old not in new and old in text):
+            return False
+    return True
 
 
 def _label(name: str, args: dict, scrub: Callable[[str], str]) -> str:
@@ -118,7 +138,7 @@ class Agent:
         self.check: Optional[CheckResult] = None
         self.summary = ""
         self._format_errors = 0
-        self._failed_paths: Dict[str, None] = {}  # edit/write paths whose last attempt failed
+        self._failed_calls: List[Tuple[str, dict]] = []  # edits and writes that failed (name, args)
         self._start = 0.0
         self._status = "running"
 
@@ -216,7 +236,8 @@ class Agent:
         bad_format = False
         pending_stop: Optional[_Stop] = None
         finished = False
-        failed = set()  # this response's failed edits or writes (paths) and unknown tools, not yet redone
+        failed: List[Tuple[str, dict]] = []  # this response's failed edits and writes
+        unchecked = False  # a failed call whose change cannot be looked for: malformed, no path, unknown tool
         skip_message = "This call was not run: finish was already called in this response."
         for i, call in enumerate(calls):
             if finished:
@@ -236,13 +257,13 @@ class Agent:
                     raise ValueError("expected a JSON object")
             except ValueError as exc:
                 bad_format = True
-                if call.name in MUTATING_TOOLS:
-                    failed.add("(malformed %s call %d)" % (call.name, i))
+                unchecked = unchecked or call.name in MUTATING_TOOLS
                 self._progress("%s: invalid arguments" % call.name)
                 self._tool_message(call.id, "Error: invalid JSON arguments: %s" % exc)
                 continue
             self._progress(self._scrub(_label(call.name, args, self._scrub)))
-            if call.name == "finish" and failed:
+            if call.name == "finish" and (unchecked or not all(
+                    _landed(self.ctx.workdir, *f) for f in failed)):
                 # Finishing on top of a failed edit would report work that did not happen.
                 finished = True
                 skip_message = "This call was not run: it came after a finish that was refused."
@@ -254,16 +275,14 @@ class Agent:
                 pending_stop = self._handle_finish(call.id, args)
             else:
                 output, ok = self._run_tool(call.name, args)
-                if call.name in MUTATING_TOOLS:
-                    path = _path_key(args.get("path"))
-                    if ok:
-                        failed.discard(path)
-                        self._failed_paths.pop(path, None)
+                if call.name in MUTATING_TOOLS and not ok:
+                    if isinstance(args.get("path"), str) and args["path"]:
+                        failed.append((call.name, args))
+                        self._failed_calls.append((call.name, args))
                     else:
-                        failed.add(path)
-                        self._failed_paths[path] = None
+                        unchecked = True
                 elif call.name not in KNOWN_TOOLS:
-                    failed.add("(unknown tool %s)" % call.name)  # maybe a misnamed edit
+                    unchecked = True  # maybe a misnamed edit
                 self._tool_message(call.id, output)
         if pending_stop is not None:
             raise pending_stop
@@ -355,9 +374,11 @@ class Agent:
         self._status = status
         self._save()
         summary = self.summary
-        if summary and self._failed_paths:
-            # The summary is the model's word; say which of its edits never landed.
-            summary += UNRESOLVED_NOTE % ", ".join(self._scrub(p) for p in self._failed_paths)
+        missing = sorted({os.path.normpath(args["path"]) for name, args in self._failed_calls
+                          if not _landed(self.ctx.workdir, name, args)})
+        if summary and missing:
+            # The summary is the model's word; say which files lack a change it tried to make.
+            summary += UNRESOLVED_NOTE % ", ".join(self._scrub(p) for p in missing)
         return AgentResult(
             status=status,
             summary=summary,

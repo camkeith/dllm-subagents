@@ -386,7 +386,7 @@ class AgentTest(unittest.TestCase):
         res = agent.run("task")
         self.assertEqual((res.status, res.steps), ("done", 2))
         self.assertTrue(res.summary.startswith("fixed it"))
-        self.assertIn("not redone: missing.py", res.summary)  # the model never redid the failed edit
+        self.assertIn("edit or write that failed: missing.py", res.summary)  # never redone
         self.assertFalse((self.workdir / "b.txt").exists())  # calls after a refused finish still skip
         msgs = [m["content"] for m in self.client.calls[1] if m["role"] == "tool"]
         self.assertTrue(msgs[0].startswith("Error:"))
@@ -407,7 +407,7 @@ class AgentTest(unittest.TestCase):
 
     def test_failed_edit_retried_in_same_response_does_not_block_finish(self):
         (self.workdir / "a.txt").write_text("one\n")
-        c = tool_completion(("edit", {"path": "a.txt", "edits": [{"old_text": "nope", "new_text": "x"}]}),
+        c = tool_completion(("edit", {"path": "a.txt", "edits": [{"old_text": "on ", "new_text": "two"}]}),
                             ("edit", {"path": "./a.txt", "edits": [{"old_text": "one", "new_text": "two"}]}),
                             ("finish", {"summary": "s"}))
         res = self.agent([c]).run("task")
@@ -432,7 +432,42 @@ class AgentTest(unittest.TestCase):
         self.assertEqual(res.status, "done")
         self.assertIn("changed x.py", res.summary)
         self.assertIn("x.py", res.summary.split("changed x.py", 1)[1])  # the harness note names it
-        self.assertIn("failed and were not redone", res.summary)
+        self.assertIn("lack the change of an edit or write that failed", res.summary)
+
+    def test_other_edit_to_same_file_does_not_clear_a_failed_edit(self):
+        (self.workdir / "a.txt").write_text("one\ntwo\n")
+        c = tool_completion(("edit", {"path": "a.txt", "edits": [{"old_text": "nope", "new_text": "NEW"}]}),
+                            ("edit", {"path": "a.txt", "edits": [{"old_text": "two", "new_text": "three"}]}),
+                            ("finish", {"summary": "s"}))
+        res = self.agent([c, finish("again")]).run("task")
+        self.assertEqual((res.status, res.steps), ("done", 2))  # the first finish was refused
+        self.assertIn("edit or write that failed: a.txt", res.summary)
+
+    def test_relative_path_redo_clears_an_absolute_failure(self):
+        (self.workdir / "a.txt").write_text("one\n")
+        c = tool_completion(("edit", {"path": str(self.workdir / "a.txt"),
+                                      "edits": [{"old_text": "onee", "new_text": "uno"}]}),
+                            ("edit", {"path": "a.txt", "edits": [{"old_text": "one", "new_text": "uno"}]}),
+                            ("finish", {"summary": "s"}))
+        res = self.agent([c]).run("task")
+        self.assertEqual((res.status, res.steps, res.summary), ("done", 1, "s"))
+
+    def test_bash_redo_or_change_already_in_place_leaves_no_note(self):
+        (self.workdir / "a.txt").write_text("one\n")
+        edit = ("edit", {"path": "a.txt", "edits": [{"old_text": "one", "new_text": "uno"}]})
+        twice = tool_completion(edit, edit, ("finish", {"summary": "twice"}))  # the second finds no "one"
+        res = self.agent([twice]).run("task")
+        self.assertEqual((res.status, res.steps, res.summary), ("done", 1, "twice"))
+        (self.workdir / "b.txt").write_text("b\n")
+        miss = ("edit", {"path": "b.txt", "edits": [{"old_text": "nope", "new_text": "B"}]})
+        res = self.agent([tool_completion(miss), tool_completion(("bash", {"command": "printf 'B\\n' > b.txt"})), finish("by bash")]).run("task")
+        self.assertEqual((res.status, res.summary), ("done", "by bash"))
+
+    def test_edit_without_path_blocks_finish_but_adds_no_note(self):
+        c = tool_completion(("edit", {"edits": [{"old_text": "a", "new_text": "b"}]}),
+                            ("finish", {"summary": "s"}))
+        res = self.agent([c, finish("again")]).run("task")
+        self.assertEqual((res.status, res.steps, res.summary), ("done", 2, "again"))
 
     def test_summary_has_no_note_when_failed_edit_was_redone(self):
         bad = ("edit", {"path": "x.py", "edits": [{"old_text": "a", "new_text": "b"}]})

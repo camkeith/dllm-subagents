@@ -37,7 +37,7 @@ Codex uses `.codex-plugin/plugin.json` and `codex.mcp.json` instead of `.mcp.jso
 ## Requirements
 
 - Python 3.9 or newer, available as `python3` on PATH.
-- git 2.26 or newer (snapshots use `--pathspec-from-file`).
+- git 2.31 or newer (snapshots set filter drivers through `GIT_CONFIG_COUNT`).
 - macOS or Linux.
 
 ## API keys
