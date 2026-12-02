@@ -19,10 +19,11 @@ handler the model registered runs after it), only when all of these hold:
   code is an easy way to fake a pass;
 - the suite was built from objects bound before any model code ran: the hidden modules it made,
   the stdlib TestSuite class, its loader, and its checker with every builtin the checker uses;
-- no function, class or other descriptor in unittest's modules and classes, in builtins, in its
-  result class or in the hidden test classes was replaced, added or removed, and no function there
-  got another __code__, __defaults__ or __kwdefaults__. Plain data such as
-  `TestCase.maxDiff = None` is not compared.
+- compared before and after the run, no function, class or other descriptor in unittest's modules
+  and classes, in builtins, in its result class or in the hidden test classes was replaced, added
+  or removed, and no function there got another __code__, __defaults__ or __kwdefaults__. A change
+  undone before the run ends is not seen. Plain data such as `TestCase.maxDiff = None`, and the
+  hidden modules' other functions and data, are not compared.
 
 It is started with -I and the repo appended to the end of sys.path, so a repo file named like a
 stdlib module (unittest.py, types.py) cannot shadow the stdlib; with -S, so an installed package

@@ -744,6 +744,15 @@ class CaseTests(unittest.TestCase):
         result = self.hidden(case, root)
         self.assertEqual(result.returncode, 0, result.stdout[-2000:])
 
+    def test_fix_failing_test_task_forbids_what_the_check_refuses(self):
+        """The hidden check fails a correct fix that adds a file under tests/ (an added
+        tests/test_inventory/ package would shadow the test module), so the task must say so."""
+        case = eval_cases.CASES_BY_NAME["fix_failing_test"]
+        root = self.repo(case, reference=True)
+        eval_cases.write_files(root, {"tests/test_extra.py": "import unittest\n"})
+        self.assertNotEqual(self.hidden(case, root).returncode, 0)
+        self.assertIn("Do not add, edit, rename or delete any file under tests/", case.task)
+
     def test_repo_copies_keep_symlinks(self):
         """The hidden checks copy the repo to run the model's tests; a symlink loop the model left
         must be copied as a link, not followed."""
