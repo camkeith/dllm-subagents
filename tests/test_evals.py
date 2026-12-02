@@ -964,6 +964,21 @@ class RunnerUnitTests(unittest.TestCase):
                                            [FAKE_KEY], False, 1)
                 self.assertIs(row["provider_error"], flag)
 
+    def test_write_rows_keeps_the_file_mode(self):
+        """An existing --out file keeps its mode; a new one gets the usual 0o666 minus the umask."""
+        with open(self.out, "w") as f:
+            f.write("old")
+        os.chmod(self.out, 0o640)
+        evals.write_rows(self.out, [_row()], [])
+        self.assertEqual(stat.S_IMODE(os.stat(self.out).st_mode), 0o640)
+        os.unlink(self.out)
+        old = os.umask(0o022)
+        try:
+            evals.write_rows(self.out, [_row()], [])
+        finally:
+            os.umask(old)
+        self.assertEqual(stat.S_IMODE(os.stat(self.out).st_mode), 0o644)
+
     def test_output_tail_does_not_cut_a_key_in_half(self):
         text = "a" * 100 + FAKE_KEY + "b" * (evals.OUTPUT_TAIL_CHARS - 10)
         self.assertIn(FAKE_KEY[-10:], text[-evals.OUTPUT_TAIL_CHARS:])  # a raw cut would leak this piece

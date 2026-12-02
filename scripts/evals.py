@@ -14,6 +14,7 @@ import json
 import os
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -139,12 +140,20 @@ def check_out_path(path):
 
 def write_rows(path, rows, known_keys):
     """Write every row so far as JSON, replacing the file atomically. Values are redacted before
-    encoding: JSON escaping could otherwise hide a key containing a quote or backslash."""
+    encoding: JSON escaping could otherwise hide a key containing a quote or backslash. The file
+    keeps the mode it had, or gets the usual 0o666 minus the umask (mkstemp alone makes it 0600)."""
     clean = [{k: redact(v, known_keys) if isinstance(v, str) else v for k, v in row.items()} for row in rows]
     path = Path(path)
+    try:
+        mode = stat.S_IMODE(os.stat(str(path)).st_mode)
+    except FileNotFoundError:
+        umask = os.umask(0)
+        os.umask(umask)
+        mode = 0o666 & ~umask
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".")  # unique: no clobbering
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
+            os.fchmod(f.fileno(), mode)
             f.write(json.dumps(clean, indent=2) + "\n")
         os.replace(tmp, str(path))
     except BaseException:
