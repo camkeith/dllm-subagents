@@ -616,12 +616,12 @@ class RunnerTests(unittest.TestCase):
 PROFILE = types.SimpleNamespace(name="fake", model="fake-model")
 
 
-def _row(case="spec_module", repeat=1, status="done", hidden_passed=False, error=None):
+def _row(case="spec_module", repeat=1, status="done", hidden_passed=False, error=None, provider_error=False):
     passed = status == "done" and bool(hidden_passed)
     return dict(provider="fake", model="fake-model", case=case, category=case, repeat=repeat,
                 status=status, steps=1, seconds=0.1, input_tokens=1, output_tokens=1, check_exit=0,
                 hidden_passed=hidden_passed, changed_files=0, passed=passed, error=error,
-                summary="s", hidden_output="")
+                provider_error=provider_error, summary="s", hidden_output="")
 
 
 class RunnerUnitTests(unittest.TestCase):
@@ -794,16 +794,38 @@ class RunnerUnitTests(unittest.TestCase):
         self.assertIn("fake spec_module #1 done: OSError: boom", out)
 
     def test_summary_rows_count_provider_errors_apart(self):
-        """Rows with status error (a provider failure) are counted in their own column and left out
-        of the pass rate; a group with only errors has no rate."""
-        rows = [_row(hidden_passed=True), _row(status="error", error="HTTP 429"), _row(),
-                _row(case="write_tests", status="error", error="HTTP 500"),
+        """Provider failures are counted in their own column and left out of the pass rate; a group
+        with only provider errors has no rate."""
+        rows = [_row(hidden_passed=True), _row(status="error", error="HTTP 429", provider_error=True), _row(),
+                _row(case="write_tests", status="error", error="HTTP 500", provider_error=True),
                 _row(case="debug_symptom", status="limit_reached", hidden_passed=True)]
         self.assertEqual(evals.summary_rows(rows, "case"), [
             ("fake", "spec_module", "3", "1", "2", "1", "1", "50%"),
             ("fake", "write_tests", "1", "1", "0", "0", "0", "-"),
             ("fake", "debug_symptom", "1", "0", "0", "1", "0", "0%"),
         ])
+
+    def test_summary_rows_count_model_errors_as_failures(self):
+        """Status error is also the model's failure (format errors, a check that cannot run): only
+        rows flagged provider_error leave the rate."""
+        model_error = _row(status="error", error="Stopped after 3 consecutive format errors")
+        self.assertEqual(evals.summary_rows([_row(hidden_passed=True), model_error], "case"),
+                         [("fake", "spec_module", "2", "0", "1", "1", "1", "50%")])
+        provider = _row(status="error", error="HTTP 429", provider_error=True)
+        self.assertEqual(evals.summary_rows([_row(hidden_passed=True), provider], "case"),
+                         [("fake", "spec_module", "2", "1", "1", "1", "1", "100%")])
+
+    def test_run_case_records_provider_error(self):
+        case = eval_cases.CASES_BY_NAME["spec_module"]
+        for flag in (True, False):
+            result = AgentResult(status="error", summary="", limit=None, error="x", check=None, steps=1,
+                                 seconds=0.1, input_tokens=1, output_tokens=1, provider_error=flag)
+            with self.subTest(provider_error=flag), \
+                    mock.patch.object(evals.smoke, "run_agent", return_value=result), \
+                    mock.patch.object(evals, "run_hidden", return_value=(False, "")):
+                row, _, _ = evals.run_case(PROFILE, FAKE_KEY, case, evals.smoke.load_providers()[0], [],
+                                           [FAKE_KEY], False, 1)
+                self.assertIs(row["provider_error"], flag)
 
     def test_output_tail_does_not_cut_a_key_in_half(self):
         text = "a" * 100 + FAKE_KEY + "b" * (evals.OUTPUT_TAIL_CHARS - 10)

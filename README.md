@@ -143,7 +143,7 @@ A run passes when the agent finishes with status `done` and the hidden check pas
 
 The nonce rules out early exits, skips and simple patching of `unittest`, but code the model writes runs inside the grader process, and a model with unrestricted bash can still forge a pass: read the nonce from the runner's memory, leave a detached process running during the check, edit the harness files, or plant modules in a writable stdlib directory. Real isolation is an open item in `TODOS.md`.
 
-The per-case and per-category summaries count provider failures (status `error`, such as a rate limit) in an `errors` column and leave them out of the pass rate: rate is passes / (runs - errors), shown as `-` when every run errored.
+The per-case and per-category summaries count provider failures (a provider error, such as a rate limit, that ended the run) in an `errors` column and leave them out of the pass rate: rate is passes / (runs - errors), shown as `-` when every run hit a provider error. A run the model itself ended in status `error` (such as three replies in a row without a valid tool call) counts as a failed run, not a provider error. Each row in `--out` records this as `provider_error`.
 
 The hidden checks are hidden, not secret. The agent and the hidden check run with `HOME` and `TMPDIR` pointing at a throwaway directory inside the run's temp dir, so the real home and other kept runs are not the obvious place to look, but the model's `bash` is not sandboxed: it can still find `scripts/eval_cases.py` (or a kept run) and read the checks. The scores measure models that do the job, not ones that hunt for the grader.
 

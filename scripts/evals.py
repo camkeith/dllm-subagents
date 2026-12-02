@@ -170,7 +170,7 @@ def run_case(profile, key, case, settings, secret_names, known_keys, keep, repea
         ("category", case.category), ("repeat", repeat), ("status", "crashed"), ("steps", None),
         ("seconds", None), ("input_tokens", None), ("output_tokens", None), ("check_exit", None),
         ("hidden_passed", None), ("changed_files", None), ("passed", False), ("error", None),
-        ("summary", None), ("hidden_output", None),
+        ("provider_error", False), ("summary", None), ("hidden_output", None),
     ])
     env = run_env(secret_names, settings.pass_env)
     # The agent and the hidden check get a HOME and TMPDIR inside base, so the user's home and the
@@ -186,7 +186,8 @@ def run_case(profile, key, case, settings, secret_names, known_keys, keep, repea
         row.update(status=result.status, steps=result.steps, seconds=round(result.seconds, 1),
                    input_tokens=result.input_tokens, output_tokens=result.output_tokens,
                    check_exit=result.check.exit_code if result.check else None,
-                   error=result.error or result.limit, summary=result.summary)
+                   error=result.error or result.limit, provider_error=result.provider_error,
+                   summary=result.summary)
         try:
             row["changed_files"] = changed_files(repo, env)
         except (subprocess.CalledProcessError, OSError):  # e.g. the model broke .git; still score it
@@ -221,13 +222,14 @@ def print_table(header, rows):
 
 
 def summary_rows(rows, field):
-    """Per (provider, field) totals: runs, errors (status error: a provider failure, not the model's),
+    """Per (provider, field) totals: runs, errors (provider failures only, such as a rate limit; a
+    run the model ended in status error, such as one stopped for format errors, is a failed run),
     done, hidden passes, passes, and pass rate (passes / (runs - errors), "-" when that is 0)."""
     groups = OrderedDict()
     for row in rows:
         g = groups.setdefault((row["provider"], row[field]), [0, 0, 0, 0, 0])
         g[0] += 1
-        g[1] += row["status"] == "error"
+        g[1] += bool(row["provider_error"])
         g[2] += row["status"] == "done"
         g[3] += bool(row["hidden_passed"])
         g[4] += row["passed"]

@@ -105,6 +105,7 @@ class AgentTest(unittest.TestCase):
         res = self.agent([text_only(), text_only(), text_only()]).run("task")
         self.assertEqual(res.status, "error")
         self.assertIn("format", res.error)
+        self.assertFalse(res.provider_error)  # the model's failure, not the provider's
 
     def test_format_error_counter_resets(self):
         script = [text_only(), text_only(), write("a.txt"), text_only(), text_only(), finish()]
@@ -254,7 +255,7 @@ class AgentTest(unittest.TestCase):
         started = time.monotonic()
         res = Agent(client, self.ctx, Limits()).run("task")
         self.assertLess(time.monotonic() - started, 5)  # not the 8 s Retry-After
-        self.assertEqual((res.status, res.error), ("cancelled", None))
+        self.assertEqual((res.status, res.error, res.provider_error), ("cancelled", None, False))
         self.assertEqual(len(requests), 1)
 
     def test_model_call_stopped_by_deadline_is_limit_reached(self):
@@ -266,6 +267,7 @@ class AgentTest(unittest.TestCase):
         res = Agent(client, self.ctx, Limits(max_seconds=300), clock=lambda: 0.0).run("task")
         self.assertEqual((res.status, res.limit), ("limit_reached", "max_seconds"))
         self.assertIn("time limit reached", res.error)  # the last provider failure stays visible
+        self.assertFalse(res.provider_error)
 
     def test_client_gets_the_cancel_event(self):
         agent = self.agent([finish()])
@@ -287,6 +289,16 @@ class AgentTest(unittest.TestCase):
         res = self.agent([boom]).run("task")
         self.assertEqual(res.status, "error")
         self.assertIn("bad tools", res.error)
+        self.assertTrue(res.provider_error)
+
+    def test_only_provider_failures_set_provider_error(self):
+        def unexpected(messages):
+            raise AttributeError("'str' object has no attribute 'get'")
+
+        res = self.agent([unexpected]).run("task")
+        self.assertEqual((res.status, res.provider_error), ("error", False))
+        res = self.agent([finish()]).run("task")
+        self.assertEqual((res.status, res.provider_error), ("done", False))
 
     def test_unexpected_client_exception_ends_run(self):
         path = self.dir / "traj.json"

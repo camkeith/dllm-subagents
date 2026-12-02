@@ -55,18 +55,20 @@ class AgentResult:
     seconds: float
     input_tokens: int
     output_tokens: int
+    provider_error: bool = False  # status error because the provider failed, not the model
 
 
 class _Stop(Exception):
     """Control flow: ends the run with the given status."""
 
     def __init__(self, status: str, *, limit: Optional[str] = None, error: Optional[str] = None,
-                 check_cut: bool = False):
+                 check_cut: bool = False, provider: bool = False):
         super().__init__(status)
         self.status = status
         self.limit = limit
         self.error = error
         self.check_cut = check_cut  # the run's time limit cut the check short: not a check failure
+        self.provider = provider  # the provider failed (LLMError), not the model or the harness
 
 
 def _file_bytes(workdir: Path, path: object) -> Optional[bytes]:
@@ -199,7 +201,7 @@ class Agent:
                 raise _Stop("cancelled")
             if isinstance(exc, DeadlineReached):  # the run's time ran out, not a provider failure
                 raise _Stop("limit_reached", limit="max_seconds", error=str(exc))
-            raise _Stop("error", error=str(exc))
+            raise _Stop("error", error=str(exc), provider=True)
         self.input_tokens += completion.input_tokens
         self.output_tokens += completion.output_tokens
         self.messages.append(self._scrub_message(completion.message))
@@ -408,6 +410,7 @@ class Agent:
             seconds=self._seconds(),
             input_tokens=self.input_tokens,
             output_tokens=self.output_tokens,
+            provider_error=stop.provider,
         )
 
     def _save(self) -> None:
