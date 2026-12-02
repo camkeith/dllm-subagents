@@ -56,40 +56,41 @@ def changed_files(repo, env):
 
 
 def run_hidden(case, repo, env):
-    """Write the hidden files and run their tests through the hidden runner (python3 resolved on
-    env's PATH). Passes only when the runner exits 0 AND printed this run's nonce, which it does only
-    when tests ran, all passed and none was skipped. Fails without running anything when the repo
-    already has a top-level eval_hidden_* path (a model-made module, package or link would shadow or
-    redirect the hidden files). Returns (passed, output)."""
-    leftovers = sorted(name for name in os.listdir(str(repo)) if name.startswith("eval_hidden_"))
-    if leftovers:
-        return False, ("hidden check not run: the repo already has %s (eval_hidden_* names are reserved "
-                       "for the hidden check)" % ", ".join(leftovers))
-    eval_cases.write_files(repo, case.hidden.files)
+    """Run the case's hidden tests in repo through the hidden runner (python3 resolved on env's PATH).
+    The hidden modules' sources go to the runner on stdin and are never written into the repo, and
+    the runner gets a fresh, empty bytecode cache, so no file the model left in the repo (and no
+    process it left running) can stand in for them. Passes only when the runner exits 0 AND printed
+    this run's nonce, which it does only when tests ran, all passed and none was skipped.
+    Returns (passed, output)."""
     nonce = secrets.token_hex(16)
-    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:  # files: no pipe to hang on
-        proc = subprocess.Popen(["python3", "-I", "-S", HIDDEN_RUNNER] + list(case.hidden.tests),
-                                cwd=str(repo), env=env, stdin=subprocess.PIPE, stdout=out, stderr=err,
-                                start_new_session=True)
-        try:
-            proc.stdin.write((nonce + "\n").encode())
-            proc.stdin.close()
-        except OSError:  # the runner already exited; its exit code and output say why
-            pass
-        timed_out = False
-        try:
-            proc.wait(HIDDEN_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-        try:  # also ends anything the tests left running in the runner's process group
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
-        proc.wait()
-        out.seek(0)
-        err.seek(0)
-        stdout = out.read().decode("utf-8", "replace")
-        output = err.read().decode("utf-8", "replace") + stdout.replace(nonce, "")
+    sources = {rel[:-len(".py")].replace("/", "."): text for rel, text in case.hidden.files.items()}
+    pycache = tempfile.mkdtemp(prefix="dllm-eval-pyc-")  # the harness's temp dir, not env's TMPDIR
+    try:
+        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:  # files: no pipe to hang on
+            proc = subprocess.Popen(["python3", "-I", "-S", "-X", "pycache_prefix=" + pycache, HIDDEN_RUNNER]
+                                    + list(case.hidden.tests), cwd=str(repo), env=env, stdin=subprocess.PIPE,
+                                    stdout=out, stderr=err, start_new_session=True)
+            try:
+                proc.stdin.write((nonce + "\n" + json.dumps(sources) + "\n").encode())
+                proc.stdin.close()
+            except OSError:  # the runner already exited; its exit code and output say why
+                pass
+            timed_out = False
+            try:
+                proc.wait(HIDDEN_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+            try:  # also ends anything the tests left running in the runner's process group
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            proc.wait()
+            out.seek(0)
+            err.seek(0)
+            stdout = out.read().decode("utf-8", "replace")
+            output = err.read().decode("utf-8", "replace") + stdout.replace(nonce, "")
+    finally:
+        shutil.rmtree(pycache, ignore_errors=True)
     passed = proc.returncode == 0 and not timed_out and nonce in stdout
     if timed_out:
         output += "\n[hidden check timed out after %ds]" % HIDDEN_TIMEOUT

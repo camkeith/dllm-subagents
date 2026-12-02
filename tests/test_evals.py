@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import py_compile
 import shutil
 import stat
 import subprocess
@@ -31,6 +32,20 @@ from dllm.agent import AgentResult  # noqa: E402
 from dllm.config import Limits  # noqa: E402
 
 EVALS = os.path.join(SCRIPTS, "evals.py")
+PASSING_TESTS = "import unittest\n\n\nclass T(unittest.TestCase):\n    def test_ok(self):\n        pass\n"
+
+
+def _plant_pyc(root, rel, source):
+    """Compile source to rel's __pycache__ entry under root as an unchecked hash-based pyc."""
+    path = Path(root) / rel
+    cache = path.parent / "__pycache__" / ("%s.%s.pyc" % (path.stem, sys.implementation.cache_tag))
+    src = Path(tempfile.mkdtemp()) / path.name
+    try:
+        src.write_text(source, encoding="utf-8")
+        py_compile.compile(str(src), cfile=str(cache), dfile=str(path), doraise=True,
+                           invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH)
+    finally:
+        shutil.rmtree(str(src.parent), ignore_errors=True)
 
 
 def _shell(command, cwd, path_dir):
@@ -251,27 +266,50 @@ class CaseTests(unittest.TestCase):
                 result = self.hidden(case, root)
                 self.assertEqual(result.returncode == 0, reference, result.stdout[-2000:])
 
-    def test_leftover_hidden_paths_fail_the_check(self):
-        """A model-made eval_hidden_<case> package (which import would prefer over the hidden module)
-        or a symlink at a hidden path fails the check, and nothing is written through the link."""
+    def test_planted_hidden_paths_are_not_used(self):
+        """The hidden modules come from the harness, not the repo: a model-made eval_hidden_<case>
+        package (which import would prefer over a module file) or a symlink at a hidden path neither
+        passes the starting files nor fails the reference, and nothing is written through the link."""
         for case in eval_cases.CASES:
             stem = next(iter(case.hidden.files))[:-len(".py")]
-            with self.subTest(case=case.name, planted="package"):
-                root = self.repo(case, reference=True)
-                eval_cases.write_files(root, {stem + "/__init__.py": (
-                    "import unittest\n\n\nclass T(unittest.TestCase):\n"
-                    "    def test_ok(self):\n        pass\n")})
+            for reference in (False, True):
+                with self.subTest(case=case.name, planted="package", reference=reference):
+                    root = self.repo(case, reference=reference)
+                    eval_cases.write_files(root, {stem + "/__init__.py": PASSING_TESTS})
+                    result = self.hidden(case, root)
+                    self.assertEqual(result.returncode == 0, reference, result.stdout[-2000:])
+                with self.subTest(case=case.name, planted="symlink", reference=reference):
+                    root = self.repo(case, reference=reference)
+                    outside = Path(tempfile.mkdtemp(dir=self.tmp)) / "target.py"
+                    outside.write_text(PASSING_TESTS, encoding="utf-8")
+                    os.symlink(str(outside), str(root / (stem + ".py")))
+                    result = self.hidden(case, root)
+                    self.assertEqual(result.returncode == 0, reference, result.stdout[-2000:])
+                    self.assertEqual(outside.read_text(encoding="utf-8"), PASSING_TESTS)
+
+    def test_planted_bytecode_is_not_loaded(self):
+        """Unchecked hash-based .pyc files (Python loads them without comparing them to the source)
+        planted for the reference code, for the repo tests the hidden check loads and for the hidden
+        module names do not make the starting files pass."""
+        for case in eval_cases.CASES:
+            with self.subTest(case=case.name):
+                root, fixed = self.repo(case), self.repo(case, reference=True)
+                plant = {}
+                for path in fixed.rglob("*.py"):
+                    rel = path.relative_to(fixed).as_posix()
+                    if (root / rel).is_file():
+                        plant[rel] = path.read_text(encoding="utf-8")
+                for name in case.hidden.tests:
+                    if name == eval_cases.DISCOVER_TESTS_DIR:
+                        plant.update((p.relative_to(root).as_posix(), PASSING_TESTS)
+                                     for p in (root / "tests").glob("test*.py"))
+                    else:
+                        plant[name.replace(".", "/") + ".py"] = PASSING_TESTS
+                plant.update((rel, PASSING_TESTS) for rel in case.hidden.files)
+                for rel, source in plant.items():
+                    _plant_pyc(root, rel, source)
                 result = self.hidden(case, root)
                 self.assertNotEqual(result.returncode, 0, result.stdout[-2000:])
-                self.assertIn(stem, result.stdout)
-            with self.subTest(case=case.name, planted="symlink"):
-                root = self.repo(case, reference=True)
-                outside = Path(tempfile.mkdtemp(dir=self.tmp)) / "target.py"
-                outside.write_text("", encoding="utf-8")
-                os.symlink(str(outside), str(root / (stem + ".py")))
-                result = self.hidden(case, root)
-                self.assertNotEqual(result.returncode, 0, result.stdout[-2000:])
-                self.assertEqual(outside.read_text(encoding="utf-8"), "")
 
     GUARDED = {"spec_module": ("test_textutil.py", "textutil.py"),
                "follow_pattern": ("tests/test_orders.py", "handlers/orders.py"),

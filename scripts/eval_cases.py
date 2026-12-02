@@ -1,8 +1,9 @@
 """Live eval cases for the fast subagent: starting repos, briefs, hidden checks and reference solutions.
 
 Importable without side effects. Every check and hidden test uses python3 and the stdlib only.
-A case's hidden files are written into the workdir only after the run, so the model never sees
-them; its hidden tests (run by scripts/eval_hidden_runner.py) pass when the work is correct.
+A case's hidden modules are never written into the workdir: after the run, scripts/evals.py sends
+their sources to scripts/eval_hidden_runner.py, which loads them from memory and runs them in the
+workdir. They pass when the work is correct.
 `reference` turns the starting repo into a correct solution and is used only by the offline tests.
 """
 from __future__ import annotations
@@ -29,7 +30,7 @@ DISCOVER_TESTS_DIR = "discover:tests"  # the hidden runner's form of UNITTEST_TE
 
 @dataclass
 class Hidden:
-    files: Dict[str, str]
+    files: Dict[str, str]  # module file name -> source; sent to the runner, never written
     # Test modules or names for scripts/eval_hidden_runner.py, or "discover:DIR".
     tests: List[str]
 
@@ -125,7 +126,7 @@ def _run_model_tests(replacements):
     try:
         copy = _os.path.join(tmp, "repo")
         _shutil.copytree(".", copy, symlinks=True, ignore=_shutil.ignore_patterns(
-            ".git", "__pycache__", "*.pyc", "eval_hidden_*"))
+            ".git", "__pycache__", "*.pyc"))
         for rel, source in replacements.items():
             with open(_os.path.join(copy, rel), "w", encoding="utf-8") as f:
                 f.write(source)
@@ -1129,7 +1130,7 @@ class WriteTestsHidden(unittest.TestCase):
                 try:
                     copy = os.path.join(tmp, "repo")
                     shutil.copytree(".", copy, symlinks=True, ignore=shutil.ignore_patterns(
-                        ".git", "__pycache__", "*.pyc", "eval_hidden_*"))
+                        ".git", "__pycache__", "*.pyc"))
                     with open(os.path.join(copy, "money.py"), "w", encoding="utf-8") as f:
                         f.write(source)
                     result = run_model_tests(copy)
