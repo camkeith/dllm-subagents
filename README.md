@@ -139,7 +139,11 @@ python3 scripts/evals.py --case write_tests --keep          # one job, keep the 
 python3 scripts/evals.py --out results.json                 # also write every run as JSON (after each run)
 ```
 
-A run passes when the agent finishes with status `done` and the hidden check passes. The hidden tests run through `scripts/eval_hidden_runner.py`, which prints a per-run nonce only when tests ran, all passed and none was skipped, so model code that exits early while being imported does not pass. The per-case and per-category summaries count provider failures (status `error`, such as a rate limit) in an `errors` column and leave them out of the pass rate: rate is passes / (runs - errors), shown as `-` when every run errored.
+A run passes when the agent finishes with status `done` and the hidden check passes. The hidden tests never touch the repo: `scripts/evals.py` sends their sources to `scripts/eval_hidden_runner.py` on stdin, and the runner loads them from memory with a fresh, empty bytecode cache, so a file or `.pyc` the model left in the repo cannot stand in for them. The runner prints a per-run nonce only when its own result class counted tests run, none failed and none skipped, and no `unittest` class was changed during the run. Its output is capped (64 MiB per file, and only the ends are read back) and its process group is always killed, even on Ctrl-C.
+
+The nonce rules out early exits, skips and simple patching of `unittest`, but code the model writes runs inside the grader process, and a model with unrestricted bash can still forge a pass: read the nonce from the runner's memory, leave a detached process running during the check, edit the harness files, or plant modules in a writable stdlib directory. Real isolation is an open item in `TODOS.md`.
+
+The per-case and per-category summaries count provider failures (status `error`, such as a rate limit) in an `errors` column and leave them out of the pass rate: rate is passes / (runs - errors), shown as `-` when every run errored.
 
 The hidden checks are hidden, not secret. The agent and the hidden check run with `HOME` and `TMPDIR` pointing at a throwaway directory inside the run's temp dir, so the real home and other kept runs are not the obvious place to look, but the model's `bash` is not sandboxed: it can still find `scripts/eval_cases.py` (or a kept run) and read the checks. The scores measure models that do the job, not ones that hunt for the grader.
 
