@@ -293,6 +293,17 @@ class SmokeTest(unittest.TestCase):
                 expected = module.run_env(["FAKE_API_KEY"], ()) if override is None else override
                 self.assertEqual(ctx.call_args[1]["env"], expected)
 
+    def test_load_providers_unknown_name_raises_setup_error(self):
+        self._keys("FAKE_API_KEY=%s\n" % FAKE_KEY)
+        module = self._load_module()
+        env = dict(_minimal_env(), DLLM_SUBAGENTS_CONFIG_DIR=self.cfg)
+        with mock.patch.dict(os.environ, env, clear=True):
+            with self.assertRaises(module.SetupError) as cm:
+                module.load_providers(["fake", "nope", "nada"])
+        message = str(cm.exception)
+        self.assertTrue(message.startswith("Unknown provider(s): nope, nada (known: "), message)
+        self.assertIn("fake", message.split("(known: ", 1)[1])
+
     def test_list_models_tolerates_odd_shapes(self):
         module = self._load_module()
         profile = type("P", (), {"base_url": "http://x/v1"})()

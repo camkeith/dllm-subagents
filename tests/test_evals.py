@@ -506,6 +506,26 @@ class RunnerUnitTests(unittest.TestCase):
             self.assertEqual(f.read(), "old results")
         self.assertFalse(os.path.exists(self.out + ".tmp"))
 
+    def test_out_temp_files_do_not_clobber_a_file_named_like_them(self):
+        """The probe and the atomic write use fresh temp names, so a file at <out>.tmp is left alone
+        and no temp file is left behind."""
+        with open(self.out + ".tmp", "w") as f:
+            f.write("mine")
+        with mock.patch.object(evals, "run_case", side_effect=lambda *a: (_row(repeat=a[-1]), None, None)):
+            code, _ = self.main("--case", "spec_module", "--out", self.out)
+        self.assertEqual(code, 0)
+        with open(self.out + ".tmp") as f:
+            self.assertEqual(f.read(), "mine")
+        self.assertEqual(sorted(os.listdir(self.tmp.name)), ["rows.json", "rows.json.tmp"])
+
+    def test_repeated_case_and_provider_names_run_once(self):
+        with mock.patch.object(evals, "run_case", side_effect=lambda *a: (_row(repeat=a[-1]), None, None)) as rc:
+            code, _ = self.main("--provider", "fake", "--provider", "fake", "--case", "spec_module",
+                                "--case", "write_tests", "--case", "spec_module")
+        self.assertEqual(code, 0)
+        self.assertEqual(evals.smoke.load_providers.call_args[0][0], ["fake"])
+        self.assertEqual([c.args[2].name for c in rc.call_args_list], ["spec_module", "write_tests"])
+
     def test_out_write_failure_mid_run_keeps_going(self):
         real = evals.write_rows
         calls = []

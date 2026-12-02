@@ -106,9 +106,9 @@ def check_out_path(path):
     path = Path(path)
     if path.is_dir():
         raise IsADirectoryError(21, "is a directory")
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text("", encoding="utf-8")
-    tmp.unlink()
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".")
+    os.close(fd)
+    os.unlink(tmp)
 
 
 def write_rows(path, rows, known_keys):
@@ -116,9 +116,17 @@ def write_rows(path, rows, known_keys):
     encoding: JSON escaping could otherwise hide a key containing a quote or backslash."""
     clean = [{k: redact(v, known_keys) if isinstance(v, str) else v for k, v in row.items()} for row in rows]
     path = Path(path)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(clean, indent=2) + "\n", encoding="utf-8")
-    os.replace(str(tmp), str(path))
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".")  # unique: no clobbering
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(clean, indent=2) + "\n")
+        os.replace(tmp, str(path))
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def run_case(profile, key, case, settings, secret_names, known_keys, keep, repeat):
@@ -208,7 +216,7 @@ def main(argv=None):
     if args.repeat < 1:
         print("--repeat must be at least 1")
         return 1
-    names = args.case or [c.name for c in eval_cases.CASES]
+    names = list(OrderedDict.fromkeys(args.case or [c.name for c in eval_cases.CASES]))  # dedupe, keep order
     unknown = [n for n in names if n not in eval_cases.CASES_BY_NAME]
     if unknown:
         print("Unknown case(s): %s (known: %s)" % (", ".join(unknown),
@@ -216,7 +224,8 @@ def main(argv=None):
         return 1
     cases = [eval_cases.CASES_BY_NAME[n] for n in names]
     try:
-        settings, keyed, secret_names, known_keys = smoke.load_providers(args.provider)
+        settings, keyed, secret_names, known_keys = smoke.load_providers(
+            list(OrderedDict.fromkeys(args.provider)) if args.provider else None)
     except smoke.SetupError as exc:
         print(exc)
         return 1
