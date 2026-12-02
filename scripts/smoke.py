@@ -99,9 +99,10 @@ def load_providers(names=None):
 
 
 def run_agent(profile, key, workdir, task, check, secret_names, limits, traj, redact=(), pass_env=(),
-              files=()):
-    """Run the real Agent in workdir the way RunManager does (files are loaded into the task message)."""
-    ctx = ToolContext(workdir, threading.Event(), env=run_env(secret_names, pass_env))
+              files=(), env=None):
+    """Run the real Agent in workdir the way RunManager does (files are loaded into the task message).
+    env, when given, replaces run_env(secret_names, pass_env) as the tools' environment."""
+    ctx = ToolContext(workdir, threading.Event(), env=run_env(secret_names, pass_env) if env is None else env)
     agent = Agent(ChatClient(profile, key), ctx, limits, check_command=check, trajectory_path=traj,
                   redact=redact)
     loaded, notes = load_files(workdir, list(files))

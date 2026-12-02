@@ -555,6 +555,32 @@ class RunnerUnitTests(unittest.TestCase):
                                        [FAKE_KEY], False, 1)
         self.assertEqual((row["passed"], row["changed_files"], row["error"]), (True, None, None))
 
+    def test_agent_and_hidden_check_get_a_throwaway_home_and_tmpdir(self):
+        result = AgentResult(status="done", summary="s", limit=None, error=None, check=None, steps=1,
+                             seconds=0.1, input_tokens=1, output_tokens=1)
+        case = eval_cases.CASES_BY_NAME["spec_module"]
+        seen = {}
+
+        def agent(profile, key, repo, *args, **kwargs):
+            seen["repo"], seen["agent"] = Path(repo), kwargs["env"]
+            self.assertTrue(all(os.path.isdir(kwargs["env"][n]) for n in ("HOME", "TMPDIR")))
+            return result
+
+        def hidden(case, repo, env):
+            seen["hidden"] = env
+            return True, "ok"
+
+        with mock.patch.object(evals.smoke, "run_agent", side_effect=agent), \
+                mock.patch.object(evals, "run_hidden", side_effect=hidden):
+            row, _, _ = evals.run_case(PROFILE, FAKE_KEY, case, evals.smoke.load_providers()[0], [],
+                                       [FAKE_KEY], False, 1)
+        self.assertTrue(row["passed"], row)
+        self.assertEqual(seen["agent"], seen["hidden"])
+        for name in ("HOME", "TMPDIR"):
+            self.assertEqual(Path(seen["agent"][name]).parent, seen["repo"].parent)
+            self.assertNotEqual(seen["agent"][name], os.environ.get(name))
+        self.assertFalse(seen["repo"].parent.exists())  # removed with the run's base dir
+
     def test_write_rows_redacts_keys_that_json_would_escape(self):
         key = 'sk-a"b\\c-123456'
         row = _row(error="provider said " + key)

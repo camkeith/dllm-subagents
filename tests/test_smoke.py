@@ -280,6 +280,19 @@ class SmokeTest(unittest.TestCase):
         self.assertEqual(cm.exception.code, 302)
         self.assertEqual(hits, [])  # the key was never sent to the redirect target
 
+    def test_run_agent_uses_env_when_given(self):
+        """run_agent's env override (evals' throwaway HOME and TMPDIR) reaches the tools; without
+        it the tools get run_env as before."""
+        module = self._load_module()
+        for override in (None, {"PATH": os.defpath, "HOME": os.path.join(self.tmp.name, "home")}):
+            with self.subTest(override=override), mock.patch.object(module, "ToolContext") as ctx, \
+                    mock.patch.object(module, "Agent"), mock.patch.object(module, "ChatClient"):
+                kwargs = {} if override is None else {"env": override}
+                module.run_agent(None, FAKE_KEY, self.tmp.name, "task", "check", ["FAKE_API_KEY"], None,
+                                 None, **kwargs)
+                expected = module.run_env(["FAKE_API_KEY"], ()) if override is None else override
+                self.assertEqual(ctx.call_args[1]["env"], expected)
+
     def test_list_models_tolerates_odd_shapes(self):
         module = self._load_module()
         profile = type("P", (), {"base_url": "http://x/v1"})()

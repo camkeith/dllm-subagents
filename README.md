@@ -141,6 +141,8 @@ python3 scripts/evals.py --out results.json                 # also write every r
 
 A run passes when the agent finishes with status `done` and the hidden check passes. The hidden tests run through `scripts/eval_hidden_runner.py`, which prints a per-run nonce only when tests ran, all passed and none was skipped, so model code that exits early while being imported does not pass. The per-case and per-category summaries count provider failures (status `error`, such as a rate limit) in an `errors` column and leave them out of the pass rate: rate is passes / (runs - errors), shown as `-` when every run errored.
 
+The hidden checks are hidden, not secret. The agent and the hidden check run with `HOME` and `TMPDIR` pointing at a throwaway directory inside the run's temp dir, so the real home and other kept runs are not the obvious place to look, but the model's `bash` is not sandboxed: it can still find `scripts/eval_cases.py` (or a kept run) and read the checks. The scores measure models that do the job, not ones that hunt for the grader.
+
 | Job | What it asks for | Hidden check |
 | --- | --- | --- |
 | `spec_module` | Build `slugify` from a written spec, with tests | Spec tests, edge cases included |

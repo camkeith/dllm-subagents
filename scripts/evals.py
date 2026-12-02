@@ -132,12 +132,16 @@ def run_case(profile, key, case, settings, secret_names, known_keys, keep, repea
         ("summary", None), ("hidden_output", None),
     ])
     env = run_env(secret_names, settings.pass_env)
+    # The agent and the hidden check get a HOME and TMPDIR inside base, so the user's home and the
+    # other (kept) runs are not the obvious place to look. git keeps env.
+    agent_env = dict(env, HOME=str(base / "home"), TMPDIR=str(base / "tmp"))
     try:
-        repo.mkdir()
+        for path in (repo, base / "home", base / "tmp"):
+            path.mkdir()
         prepare_repo(case, repo, env)
         limits = clamp_limits(settings.limits, case.limits.get("max_steps"), case.limits.get("max_seconds"))
         result = smoke.run_agent(profile, key, repo, case.task, case.check, secret_names, limits, traj,
-                                 known_keys, settings.pass_env, case.hint_files)
+                                 known_keys, settings.pass_env, case.hint_files, env=agent_env)
         row.update(status=result.status, steps=result.steps, seconds=round(result.seconds, 1),
                    input_tokens=result.input_tokens, output_tokens=result.output_tokens,
                    check_exit=result.check.exit_code if result.check else None,
@@ -146,7 +150,7 @@ def run_case(profile, key, case, settings, secret_names, known_keys, keep, repea
             row["changed_files"] = changed_files(repo, env)
         except (subprocess.CalledProcessError, OSError):  # e.g. the model broke .git; still score it
             pass
-        passed, output = run_hidden(case, repo, env)
+        passed, output = run_hidden(case, repo, agent_env)
         row["hidden_passed"] = passed
         row["hidden_output"] = output_tail(output, known_keys)
         row["passed"] = result.status == "done" and passed
