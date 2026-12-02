@@ -366,6 +366,9 @@ class CaseTests(unittest.TestCase):
             f.write("\n" + patch)
         return self.hidden(case, root)
 
+    FAKE_RUN = ("def _fake_run(self, result=None):\n    result.startTest(self)\n    result.addSuccess(self)\n"
+                "    result.stopTest(self)\n\n\n")
+
     def test_hidden_tests_are_what_gets_graded(self):
         """Model code that swaps the hidden module in sys.modules for a stand-in with one passing
         test, or narrows the hidden module's suite with load_tests, does not pass: every expected
@@ -383,6 +386,28 @@ class CaseTests(unittest.TestCase):
                   "sys.modules['eval_hidden_t'].load_tests = _load_tests\n")
         result = self.hidden_module(source, {"m.py": narrow})
         self.assertNotEqual(result.returncode, 0, result.stdout[-2000:])
+
+    def test_runner_decides_with_objects_bound_before_model_code(self):
+        """Model code that rebinds the runner's own checker, a builtin the checker uses, or the
+        unittest package's TestSuite (to a subclass that reports every test as a success) does not
+        pass the failing starting files."""
+        patches = {
+            "runner changed()": "import sys as _s\n_s.modules['__main__'].changed = lambda before: []\n"
+                                + self.FAKE_RUN + "import unittest as _u\n_u.TestCase.run = _fake_run\n",
+            "builtins.any": "import builtins as _b\n_b.any = lambda iterable: False\n"
+                            + self.FAKE_RUN + "import unittest as _u\n_u.TestCase.run = _fake_run\n",
+            "unittest.TestSuite": (
+                "import unittest as _u\n\n\ndef _flat(suite):\n    for t in suite:\n"
+                "        if isinstance(t, _u.suite.TestSuite):\n            yield from _flat(t)\n"
+                "        else:\n            yield t\n\n\nclass _Suite(_u.suite.TestSuite):\n"
+                "    def run(self, result, debug=False):\n        for t in _flat(self):\n"
+                "            result.startTest(t)\n            result.addSuccess(t)\n"
+                "            result.stopTest(t)\n        return result\n\n\n_u.TestSuite = _Suite\n"),
+        }
+        for label, patch in patches.items():
+            with self.subTest(patch=label):
+                result = self.forged("fix_failing_test", patch)
+                self.assertNotEqual(result.returncode, 0, result.stdout[-2000:])
 
     def test_planted_hidden_paths_are_not_used(self):
         """The hidden modules come from the harness, not the repo: a model-made eval_hidden_<case>

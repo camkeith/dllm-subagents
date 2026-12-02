@@ -44,10 +44,10 @@ class CountingResult(unittest.TextTestResult):
     """Counts tests run, successes, skips and problems (failures, errors, failing subtests,
     expected failures and unexpected successes) itself, instead of trusting wasSuccessful()."""
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, _set=set, **kwargs):  # set bound at import, not looked up later
         super().__init__(*args, **kwargs)
         self.ran = self.successes = self.skips = self.problems = 0
-        self.passed_ids = set()
+        self.passed_ids = _set()
 
     def startTest(self, test):
         self.ran += 1
@@ -84,35 +84,41 @@ class CountingResult(unittest.TextTestResult):
         super().addSkip(test, reason)
 
 
-def is_code(value):
-    """A function, method, class or other descriptor (classmethod, staticmethod, property): what a
-    patch that forges a pass replaces. Plain data (maxDiff = None) is not."""
-    return callable(value) or hasattr(type(value), "__get__")
+def make_checks(_any=any, _vars=vars, _callable=callable, _hasattr=hasattr, _type=type,
+                _isinstance=isinstance, _sorted=sorted, _ModuleType=types.ModuleType):
+    """(snapshot, changed), with every builtin and type they use bound here, when the runner is
+    imported, so repo code that later rebinds a builtin or one of this module's names cannot
+    change how they decide."""
 
+    def is_code(value):
+        """A function, method, class or other descriptor (classmethod, staticmethod, property):
+        what a patch that forges a pass replaces. Plain data (maxDiff = None) is not."""
+        return _callable(value) or _hasattr(_type(value), "__get__")
 
-def snapshot():
-    """Each module in CHECKED_MODULES, each class in them, and CountingResult -> a copy of its
-    namespace's code entries."""
-    owners = {CountingResult}
-    for module in CHECKED_MODULES:
-        owners.add(module)
-        owners.update(value for value in vars(module).values() if isinstance(value, type))
-    return {owner: {name: value for name, value in vars(owner).items() if is_code(value)}
-            for owner in owners}
+    def snapshot(modules, extra=()):
+        """Each module in modules, each class in them, and each class in extra -> a copy of its
+        namespace's code entries."""
+        owners = list(extra)
+        for module in modules:
+            owners.append(module)
+            owners.extend(value for value in _vars(module).values() if _isinstance(value, _type))
+        return {owner: {name: value for name, value in _vars(owner).items() if is_code(value)}
+                for owner in owners}
 
+    def changed(before):
+        """Owners in which a code entry was added, removed or replaced by other code. Replacing one
+        with plain data (sortTestMethodsUsing = None) is allowed: calling it would fail, not pass."""
+        out = []
+        for owner, code in before.items():
+            now = _vars(owner)
+            if _any(name not in now or (is_code(now[name]) and now[name] is not value)
+                    for name, value in code.items()) or _any(
+                        is_code(value) and name not in code for name, value in now.items()):
+                out.append(owner.__name__ if _isinstance(owner, _ModuleType)
+                           else "%s.%s" % (owner.__module__, owner.__qualname__))
+        return _sorted(out)
 
-def changed(before):
-    """Owners in which a code entry was added, removed or replaced by other code. Replacing one
-    with plain data (sortTestMethodsUsing = None) is allowed: calling it would fail, not pass."""
-    out = []
-    for owner, code in before.items():
-        now = vars(owner)
-        if any(name not in now or (is_code(now[name]) and now[name] is not value)
-               for name, value in code.items()) or any(
-                   is_code(value) and name not in code for name, value in now.items()):
-            out.append(owner.__name__ if isinstance(owner, types.ModuleType)
-                       else "%s.%s" % (owner.__module__, owner.__qualname__))
-    return sorted(out)
+    return snapshot, changed
 
 
 def sourceless_bytecode(top):
@@ -140,19 +146,23 @@ def register(sources):
     return hidden
 
 
-def load(loader, names, top, hidden):
-    suite = unittest.TestSuite()
+def load(loader, names, top, hidden, suite_class=unittest.suite.TestSuite):
+    """The suite to grade. suite_class is bound when the runner is imported, so repo code that
+    rebinds unittest.TestSuite cannot supply it."""
+    suite = suite_class()
     for name in names:
         if name in hidden:
             suite.addTest(loader.loadTestsFromModule(hidden[name]))
         elif name.startswith("discover:"):
-            suite.addTest(loader.discover(name[len("discover:"):], top_level_dir=top))
+            suite.addTest(loader.discover(name.partition(":")[2], top_level_dir=top))
         else:
             suite.addTest(loader.loadTestsFromName(name))
     return suite
 
 
-def main(names):
+def main(names, load=load, make_checks=make_checks, set=set, print=print):
+    """Every name the decision uses after repo code starts running is a local: a parameter bound when the
+    runner is imported, or a value made before register() runs the hidden modules."""
     resource.setrlimit(resource.RLIMIT_FSIZE, (FILE_LIMIT, FILE_LIMIT))
     nonce = sys.stdin.readline().strip()
     sources = json.loads(sys.stdin.readline() or "{}")
@@ -170,7 +180,8 @@ def main(names):
     # On the instance, so model code that sets them on the class cannot narrow which tests load.
     loader.testMethodPrefix, loader.testNamePatterns = "test", None
     runner = unittest.runner.TextTestRunner(stream=sys.stderr, verbosity=1, resultclass=CountingResult)
-    before = snapshot()  # before any repo code runs
+    snapshot, changed = make_checks()
+    before = snapshot(CHECKED_MODULES, [CountingResult])  # before any repo code runs
     sys.path.append(top)  # after the stdlib; discover finds it already there and leaves it
     hidden = register(sources)
     suite = load(loader, names, top, hidden)
