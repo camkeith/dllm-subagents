@@ -9,7 +9,7 @@ NAME is a hidden module (loaded from the module object the runner made, never th
 sys.modules), a repo test module or test name (as for `python3 -m unittest NAME`), or discover:DIR
 for `python3 -m unittest discover -s DIR -t .`.
 
-The runner prints the nonce to stdout only when its own result class counted a success for every
+The runner writes the nonce to its stdout only when its own result class counted a success for every
 test it loaded (at least one) and for every expected hidden test id, with no failure, error or
 skip, and no function, method, class or
 other descriptor in unittest's modules, their classes or that result class was changed during the
@@ -23,7 +23,10 @@ the repo either; a fresh pycache_prefix means no __pycache__ the model left in t
 and a path hook makes every directory under the repo import from .py source only, so neither a
 .pyc outside __pycache__ (which imports with no source next to it) nor an extension module stands
 in for a module, also through a symlinked directory.
-Its first action is to cap the size of any file it writes at FILE_LIMIT. Test output goes to stderr.
+Its first action is to cap the size of any file it writes at FILE_LIMIT; next it duplicates its
+stdout descriptor, and on a pass it writes the nonce there and leaves with os._exit(0), so model code
+that redirects sys.stdout or prints from an exit handler can neither hide nor bury the nonce. Test
+output goes to stderr.
 """
 import builtins
 import importlib.machinery
@@ -183,10 +186,12 @@ def load(loader, names, top, hidden, suite_class=unittest.suite.TestSuite):
     return suite
 
 
-def main(names, load=load, make_checks=make_checks, set=set, print=print):
-    """Every name the decision uses after repo code starts running is a local: a parameter bound when the
-    runner is imported, or a value made before register() runs the hidden modules."""
+def main(names, load=load, make_checks=make_checks, set=set, print=print, write=os.write,
+         exit_now=os._exit):
+    """Every name the decision uses after repo code starts running is a local: a parameter bound
+    when the runner is imported, or a value made before register() runs the hidden modules."""
     resource.setrlimit(resource.RLIMIT_FSIZE, (FILE_LIMIT, FILE_LIMIT))
+    out_fd = os.dup(1)  # the nonce's channel; model code that replaces sys.stdout does not touch it
     nonce = sys.stdin.readline().strip()
     sources = json.loads(sys.stdin.readline() or "{}")
     expected = json.loads(sys.stdin.readline() or "[]")
@@ -199,7 +204,8 @@ def main(names, load=load, make_checks=make_checks, set=set, print=print):
     loader = unittest.loader.TestLoader()
     # On the instance, so model code that sets them on the class cannot narrow which tests load.
     loader.testMethodPrefix, loader.testNamePatterns = "test", None
-    runner = unittest.runner.TextTestRunner(stream=sys.stderr, verbosity=1, resultclass=CountingResult)
+    stderr = sys.stderr
+    runner = unittest.runner.TextTestRunner(stream=stderr, verbosity=1, resultclass=CountingResult)
     snapshot, changed = make_checks()
     before = snapshot(CHECKED_MODULES + (builtins,), [CountingResult])  # before any repo code runs
     sys.path.append(top)  # after the stdlib; discover finds it already there and leaves it
@@ -212,13 +218,13 @@ def main(names, load=load, make_checks=make_checks, set=set, print=print):
     patched = changed(before)
     if patched:
         print("hidden check refused: unittest changed during the run: %s" % ", ".join(patched),
-              file=sys.stderr)
+              file=stderr)
         return 1
     if (0 < result.ran == result.successes == total and result.problems == 0 and result.skips == 0
             and expected and set(expected) <= result.passed_ids):
-        sys.stdout.write(nonce + "\n")
-        sys.stdout.flush()
-        return 0
+        stderr.flush()
+        write(out_fd, (nonce + "\n").encode())
+        exit_now(0)  # no exit handler the model registered runs after the nonce
     return 1
 
 

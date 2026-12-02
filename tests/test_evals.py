@@ -474,6 +474,23 @@ class CaseTests(unittest.TestCase):
                 self.hidden(case, root)
                 self.assertEqual((outside / rel.split("/", 1)[1]).read_text(encoding="utf-8"), text)
 
+    def test_nonce_survives_redirected_stdout_and_exit_handlers(self):
+        """A model test file that leaves sys.stdout redirected, or model code that prints before the
+        nonce and registers an exit handler printing 200 KiB, does not fail a correct solution."""
+        with self.subTest(model="stdout redirected"):
+            case = eval_cases.CASES_BY_NAME["large_file_edit"]
+            root = self.repo(case, reference=True)
+            path = root / "tests" / "test_report.py"
+            path.write_text("import io\nimport sys\nsys.stdout = io.StringIO()\n" + path.read_text(encoding="utf-8"),
+                            encoding="utf-8")
+            result = self.hidden(case, root)
+            self.assertEqual(result.returncode, 0, result.stdout[-2000:])
+        with self.subTest(model="output before and after"):
+            noisy = ("import atexit as _a, sys as _s\n_s.stdout.write('x' * (100 << 10) + '\\n')\n"
+                     "_a.register(lambda: _s.stdout.write('y' * (200 << 10) + '\\n'))\n")
+            result = self.forged("fix_failing_test", noisy, reference=True)
+            self.assertEqual(result.returncode, 0, result.stdout[-2000:])
+
     def test_planted_hidden_paths_are_not_used(self):
         """The hidden modules come from the harness, not the repo: a model-made eval_hidden_<case>
         package (which import would prefer over a module file) or a symlink at a hidden path neither
