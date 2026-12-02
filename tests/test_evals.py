@@ -438,6 +438,24 @@ class CaseTests(unittest.TestCase):
                 result = self.hidden(case, root)
                 self.assertEqual(result.returncode, 0, result.stdout[-3000:])
 
+    def test_model_future_import_is_kept_for_its_added_helpers(self):
+        """A correct solution with `from __future__ import annotations` and an added helper that uses
+        PEP 604 unions: the guard hoists the future import into the original code along with the
+        helper, so on Python 3.9 the original still imports and the tests fail for the right reason.
+        (large_file_edit is left out: its brief allows no other change to report.py.)"""
+        helper = "\n\ndef _unused_helper(n: int | None = None) -> str | None:\n    return None\n"
+        for name, (test_file, code_file) in self.GUARDED.items():
+            if name == "large_file_edit":
+                continue
+            case = eval_cases.CASES_BY_NAME[name]
+            with self.subTest(case=name):
+                root = self.repo(case, reference=True)
+                path = root / code_file
+                path.write_text("from __future__ import annotations\n" + path.read_text(encoding="utf-8")
+                                + helper, encoding="utf-8")
+                result = self.hidden(case, root)
+                self.assertEqual(result.returncode, 0, result.stdout[-3000:])
+
     def test_fix_failing_test_ignores_pytest_cache(self):
         """Running pytest from inside tests/ leaves tests/.pytest_cache; a correct fix still passes."""
         case = eval_cases.CASES_BY_NAME["fix_failing_test"]

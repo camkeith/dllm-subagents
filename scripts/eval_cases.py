@@ -152,19 +152,31 @@ def _bound_names(node):
 def _with_model_additions(original, rel):
     """original plus the top-level definitions in the model's rel (imports, defs, classes,
     assignments) whose names original does not define, so tests that import a helper the model
-    added still load. Functions original defines keep their original bodies."""
+    added still load. Functions original defines keep their original bodies. The model's
+    `from __future__` imports go to the top of original (after its docstring), so an added helper
+    annotated `int | None` still imports on Python 3.9."""
     try:
         with open(rel, encoding="utf-8") as f:
             model = f.read()
         tree = _ast.parse(model)
-        defined = {name for node in _ast.parse(original).body for name in _bound_names(node)}
+        body = _ast.parse(original).body
+        defined = {name for node in body for name in _bound_names(node)}
     except (OSError, SyntaxError, ValueError):
         return original
+    future = sorted({a.name for node in tree.body if isinstance(node, _ast.ImportFrom)
+                     and node.module == "__future__" for a in node.names})
+    if future:
+        docstring = (body and isinstance(body[0], _ast.Expr) and isinstance(body[0].value, _ast.Constant)
+                     and isinstance(body[0].value.value, str))
+        lines = original.splitlines(True)
+        at = body[0].end_lineno if docstring else 0
+        original = ("".join(lines[:at]) + "from __future__ import %s\n" % ", ".join(future)
+                    + "".join(lines[at:]))
     added = []
     for node in tree.body:
         if isinstance(node, (_ast.Import, _ast.ImportFrom)):
             if isinstance(node, _ast.ImportFrom) and node.module == "__future__":
-                continue  # only valid at the top of a file
+                continue  # hoisted above
             aliases = [a for a in node.names
                        if a.name != "*" and (a.asname or a.name.split(".")[0]) not in defined]
             if aliases:
