@@ -1097,15 +1097,16 @@ class RunnerUnitTests(unittest.TestCase):
 
     def test_run_case_records_provider_error(self):
         case = eval_cases.CASES_BY_NAME["spec_module"]
-        for flag in (True, False):
+        for flag, status in ((True, 429), (False, 400)):
             result = AgentResult(status="error", summary="", limit=None, error="x", check=None, steps=1,
-                                 seconds=0.1, input_tokens=1, output_tokens=1, provider_error=flag)
+                                 seconds=0.1, input_tokens=1, output_tokens=1, provider_error=flag,
+                                 http_status=status)
             with self.subTest(provider_error=flag), \
                     mock.patch.object(evals.smoke, "run_agent", return_value=result), \
                     mock.patch.object(evals, "run_hidden", return_value=(False, "")):
                 row, _, _ = evals.run_case(PROFILE, FAKE_KEY, case, evals.smoke.load_providers()[0], [],
                                            [FAKE_KEY], False, 1)
-                self.assertIs(row["provider_error"], flag)
+                self.assertEqual((row["provider_error"], row["http_status"]), (flag, status))
 
     def test_write_rows_keeps_the_file_mode(self):
         """An existing --out file keeps its mode; a new one gets the usual 0o666 minus the umask."""

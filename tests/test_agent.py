@@ -289,7 +289,21 @@ class AgentTest(unittest.TestCase):
         res = self.agent([boom]).run("task")
         self.assertEqual(res.status, "error")
         self.assertIn("bad tools", res.error)
-        self.assertTrue(res.provider_error)
+        # A 400 is a request the run built (bad tools, too long a context): not the provider's fault.
+        self.assertEqual((res.provider_error, res.http_status), (False, 400))
+
+    def test_provider_error_by_http_status(self):
+        """Auth, missing model, rate limits, server errors and failures without a status are the
+        provider's; other 4xx (400, 413, 422) are the run's own."""
+        cases = {None: True, 302: True, 401: True, 403: True, 404: True, 429: True, 500: True, 503: True,
+                 400: False, 413: False, 422: False}
+        for status, provider in cases.items():
+            def boom(messages, status=status):
+                raise LLMError("failed", status)
+
+            with self.subTest(status=status):
+                res = self.agent([boom]).run("task")
+                self.assertEqual((res.status, res.provider_error, res.http_status), ("error", provider, status))
 
     def test_only_provider_failures_set_provider_error(self):
         def unexpected(messages):

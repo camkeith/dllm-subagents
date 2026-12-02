@@ -184,7 +184,7 @@ def run_case(profile, key, case, settings, secret_names, known_keys, keep, repea
         ("category", case.category), ("repeat", repeat), ("status", "crashed"), ("steps", None),
         ("seconds", None), ("input_tokens", None), ("output_tokens", None), ("check_exit", None),
         ("hidden_passed", None), ("changed_files", None), ("passed", False), ("error", None),
-        ("provider_error", False), ("summary", None), ("hidden_output", None),
+        ("provider_error", False), ("http_status", None), ("summary", None), ("hidden_output", None),
     ])
     env = run_env(secret_names, settings.pass_env)
     # The agent and the hidden check get a HOME and TMPDIR inside base, so the user's home and the
@@ -201,7 +201,7 @@ def run_case(profile, key, case, settings, secret_names, known_keys, keep, repea
                    input_tokens=result.input_tokens, output_tokens=result.output_tokens,
                    check_exit=result.check.exit_code if result.check else None,
                    error=result.error or result.limit, provider_error=result.provider_error,
-                   summary=result.summary)
+                   http_status=result.http_status, summary=result.summary)
         try:
             row["changed_files"] = changed_files(repo, env)
         except (subprocess.CalledProcessError, OSError):  # e.g. the model broke .git; still score it
