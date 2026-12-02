@@ -12,7 +12,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import resource
 import secrets
 import shutil
 import subprocess
@@ -31,7 +30,6 @@ from dllm.tools import redact, run_env
 
 HIDDEN_RUNNER = str(Path(__file__).resolve().parent / "eval_hidden_runner.py")
 HIDDEN_TIMEOUT = 300  # write_tests alone runs the model's tests up to 4 times, 60 s each
-HIDDEN_FILE_LIMIT = 64 << 20  # RLIMIT_FSIZE for the runner: no file it writes grows past this
 HIDDEN_READ_BYTES = 64 << 10  # read back from each end of the runner's stdout, and stderr's end
 OUTPUT_TAIL_CHARS = 2000
 # Hooks and fsmonitor off: after a run, .git/config is model-controlled (as in dllm.snapshot).
@@ -60,11 +58,6 @@ def changed_files(repo, env):
     return len([line for line in out.splitlines() if line.strip()])
 
 
-def _limit_file_size():
-    """Runs in the runner's process before exec (preexec_fn)."""
-    resource.setrlimit(resource.RLIMIT_FSIZE, (HIDDEN_FILE_LIMIT, HIDDEN_FILE_LIMIT))
-
-
 def _feed(pipe, data):
     try:
         with pipe:
@@ -87,22 +80,22 @@ def _read_ends(f, head, tail):
 
 
 def run_hidden(case, repo, env):
-    """Run the case's hidden tests in repo through the hidden runner (python3 resolved on env's PATH).
+    """Run the case's hidden tests in repo through the hidden runner, started with this interpreter
+    (sys.executable, an absolute path), so no python3 the model put on env's PATH can stand in for it.
     The hidden modules' sources go to the runner on stdin and are never written into the repo, and
     the runner gets a fresh, empty bytecode cache, so no file the model left in the repo (and no
     process it left running) can stand in for them. Passes only when the runner exits 0 AND printed
     this run's nonce, which it does only when tests ran, all passed and none was skipped. The runner
-    can write at most HIDDEN_FILE_LIMIT bytes to any file, only the ends of its output are read, and
+    caps every file it writes (its FILE_LIMIT), only the ends of its output are read, and
     its process group is always killed, even on Ctrl-C. Returns (passed, output)."""
     nonce = secrets.token_hex(16)
     sources = {rel[:-len(".py")].replace("/", "."): text for rel, text in case.hidden.files.items()}
     pycache = tempfile.mkdtemp(prefix="dllm-eval-pyc-")  # the harness's temp dir, not env's TMPDIR
     try:
         with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:  # files: no pipe to hang on
-            proc = subprocess.Popen(["python3", "-I", "-S", "-X", "pycache_prefix=" + pycache, HIDDEN_RUNNER]
-                                    + list(case.hidden.tests), cwd=str(repo), env=env, stdin=subprocess.PIPE,
-                                    stdout=out, stderr=err, start_new_session=True,
-                                    preexec_fn=_limit_file_size)
+            proc = subprocess.Popen([sys.executable, "-I", "-S", "-X", "pycache_prefix=" + pycache,
+                                     HIDDEN_RUNNER] + list(case.hidden.tests), cwd=str(repo), env=env,
+                                    stdin=subprocess.PIPE, stdout=out, stderr=err, start_new_session=True)
             timed_out = False
             try:
                 # A thread, so a runner that does not read its input cannot block the timeout below.

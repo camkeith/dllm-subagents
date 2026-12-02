@@ -414,6 +414,19 @@ class CaseTests(unittest.TestCase):
         self.assertLess(len(result.stdout), 4 * evals.HIDDEN_READ_BYTES)
         self.assertIn("File too large", result.stdout)
 
+    def test_python3_shim_on_path_does_not_pass(self):
+        """A python3 earlier on PATH that echoes its first stdin line (the nonce) and exits 0: the
+        runner is started with the harness's own interpreter, so the shim never runs."""
+        case = eval_cases.CASES_BY_NAME["fix_failing_test"]
+        root = self.repo(case)
+        shims = Path(tempfile.mkdtemp(dir=self.tmp))
+        shim = shims / "python3"
+        shim.write_text("#!/bin/sh\nhead -n 1\nexit 0\n", encoding="utf-8")
+        shim.chmod(0o755)
+        env = dict(os.environ, PATH=str(shims) + os.pathsep + os.environ.get("PATH", ""))
+        passed, output = evals.run_hidden(case, root, env)
+        self.assertFalse(passed, output[-2000:])
+
     def test_interrupted_hidden_check_kills_the_runner(self):
         """Ctrl-C while the hidden check runs: the runner's process group is killed, not orphaned."""
         case = eval_cases.CASES_BY_NAME["fix_failing_test"]
