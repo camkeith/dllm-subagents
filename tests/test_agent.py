@@ -105,6 +105,7 @@ class AgentTest(unittest.TestCase):
         res = self.agent([text_only(), text_only(), text_only()]).run("task")
         self.assertEqual(res.status, "error")
         self.assertIn("format", res.error)
+        self.assertFalse(res.provider_error)  # the model's failure, not the provider's
 
     def test_format_error_counter_resets(self):
         script = [text_only(), text_only(), write("a.txt"), text_only(), text_only(), finish()]
@@ -254,7 +255,7 @@ class AgentTest(unittest.TestCase):
         started = time.monotonic()
         res = Agent(client, self.ctx, Limits()).run("task")
         self.assertLess(time.monotonic() - started, 5)  # not the 8 s Retry-After
-        self.assertEqual((res.status, res.error), ("cancelled", None))
+        self.assertEqual((res.status, res.error, res.provider_error), ("cancelled", None, False))
         self.assertEqual(len(requests), 1)
 
     def test_model_call_stopped_by_deadline_is_limit_reached(self):
@@ -266,6 +267,7 @@ class AgentTest(unittest.TestCase):
         res = Agent(client, self.ctx, Limits(max_seconds=300), clock=lambda: 0.0).run("task")
         self.assertEqual((res.status, res.limit), ("limit_reached", "max_seconds"))
         self.assertIn("time limit reached", res.error)  # the last provider failure stays visible
+        self.assertFalse(res.provider_error)
 
     def test_client_gets_the_cancel_event(self):
         agent = self.agent([finish()])
@@ -287,6 +289,30 @@ class AgentTest(unittest.TestCase):
         res = self.agent([boom]).run("task")
         self.assertEqual(res.status, "error")
         self.assertIn("bad tools", res.error)
+        # A 400 is a request the run built (bad tools, too long a context): not the provider's fault.
+        self.assertEqual((res.provider_error, res.http_status), (False, 400))
+
+    def test_provider_error_by_http_status(self):
+        """Auth, no credits, missing model, request timeouts, rate limits, server errors and
+        failures without a status are the provider's; other 4xx (400, 413, 422) are the run's own."""
+        cases = {None: True, 302: True, 401: True, 402: True, 403: True, 404: True, 408: True, 429: True,
+                 500: True, 503: True, 400: False, 413: False, 422: False}
+        for status, provider in cases.items():
+            def boom(messages, status=status):
+                raise LLMError("failed", status)
+
+            with self.subTest(status=status):
+                res = self.agent([boom]).run("task")
+                self.assertEqual((res.status, res.provider_error, res.http_status), ("error", provider, status))
+
+    def test_only_provider_failures_set_provider_error(self):
+        def unexpected(messages):
+            raise AttributeError("'str' object has no attribute 'get'")
+
+        res = self.agent([unexpected]).run("task")
+        self.assertEqual((res.status, res.provider_error), ("error", False))
+        res = self.agent([finish()]).run("task")
+        self.assertEqual((res.status, res.provider_error), ("done", False))
 
     def test_unexpected_client_exception_ends_run(self):
         path = self.dir / "traj.json"

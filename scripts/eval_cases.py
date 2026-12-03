@@ -1,14 +1,17 @@
 """Live eval cases for the fast subagent: starting repos, briefs, hidden checks and reference solutions.
 
-Importable without side effects. Every check and hidden command uses python3 and the stdlib only.
-A case's hidden files are written into the workdir only after the run, so the model never sees
-them; the hidden command exits 0 when the work is correct. `reference` turns the starting repo into
-a correct solution and is used only by the offline tests.
+Importable without side effects. Every check and hidden test uses python3 and the stdlib only.
+A case's hidden modules are never written into the workdir: after the run, scripts/evals.py sends
+their sources to scripts/eval_hidden_runner.py, which loads them from memory and runs them in the
+workdir. They pass when the work is correct.
+`reference` turns the starting repo into a correct solution and is used only by the offline tests.
 """
 from __future__ import annotations
 
 import hashlib
+import os
 import re
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Union
@@ -22,12 +25,14 @@ CATEGORIES = (
 COMMON_FILES = {".gitignore": "__pycache__/\n*.pyc\n"}
 
 UNITTEST_TESTS_DIR = "python3 -m unittest discover -q -s tests -t ."
+DISCOVER_TESTS_DIR = "discover:tests"  # the hidden runner's form of UNITTEST_TESTS_DIR
 
 
 @dataclass
 class Hidden:
-    files: Dict[str, str]
-    command: str
+    files: Dict[str, str]  # module file name -> source; sent to the runner, never written
+    # Test modules or names for scripts/eval_hidden_runner.py, or "discover:DIR".
+    tests: List[str]
 
 
 @dataclass
@@ -51,8 +56,19 @@ def starting_files(case: Case) -> Dict[str, str]:
 
 
 def write_files(root, files: Dict[str, str]) -> None:
+    """Write each file under root. Raises OSError, before writing it, for a path whose file or any
+    parent below root is a symlink, so a link the model planted cannot redirect a write."""
     for rel, text in files.items():
         path = Path(root) / rel
+        current = Path(root)
+        for part in Path(rel).parts:
+            current = current / part
+            try:
+                mode = os.lstat(str(current)).st_mode
+            except FileNotFoundError:
+                break
+            if stat.S_ISLNK(mode):
+                raise OSError("refusing to write %s: %s is a symlink" % (rel, current.relative_to(root)))
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
 
@@ -81,6 +97,7 @@ _MODEL_TESTS_GUARD = r'''
 
 import ast as _ast
 import os as _os
+import re as _re
 import shutil as _shutil
 import subprocess as _subprocess
 import sys as _sys
@@ -90,6 +107,23 @@ MODEL_TEST_FILE = @FILE@
 MODEL_TEST_MODULE = @MODULE@
 ORIGINAL_TEST_SOURCE = @ORIGINAL_TESTS@
 ORIGINAL_CODE = @ORIGINAL_CODE@
+# Run like the hidden runner: -I puts the stdlib before the repo (appended here), -S leaves
+# site-packages out, a fresh pycache_prefix ignores any bytecode in the repo, and a path hook
+# imports repo modules from .py source only (no sourceless .pyc, no extension module).
+_RUN_UNITTEST = (
+    "import os, sys\n"
+    "from importlib.machinery import FileFinder, SourceFileLoader, SOURCE_SUFFIXES\n"
+    "top = os.getcwd()\n"
+    "def hook(path):\n"
+    "    path = os.path.abspath(path)\n"
+    "    if path != top and not path.startswith(top + os.sep):\n"
+    "        raise ImportError(path)\n"
+    "    return FileFinder(path, (SourceFileLoader, SOURCE_SUFFIXES))\n"
+    "sys.path_hooks.insert(0, hook)\n"
+    "sys.path_importer_cache.clear()\n"
+    "sys.path.append(top)\n"
+    "import unittest\n"
+    "unittest.main(module=None, argv=['python -m unittest'] + sys.argv[1:])\n")
 
 
 def _test_names(source):
@@ -108,17 +142,86 @@ def _run_model_tests(replacements):
     tmp = _tempfile.mkdtemp()
     try:
         copy = _os.path.join(tmp, "repo")
-        _shutil.copytree(".", copy, ignore=_shutil.ignore_patterns(
-            ".git", "__pycache__", "*.pyc", "eval_hidden_*"))
+        _shutil.copytree(".", copy, symlinks=True, ignore=_shutil.ignore_patterns(
+            ".git", "__pycache__", "*.pyc"))
         for rel, source in replacements.items():
-            with open(_os.path.join(copy, rel), "w", encoding="utf-8") as f:
+            path = _os.path.join(copy, rel)
+            parent = copy
+            for part in rel.split("/")[:-1]:  # a linked directory would redirect the write: refuse
+                parent = _os.path.join(parent, part)
+                if _os.path.islink(parent):
+                    raise RuntimeError("refusing to write %s into the repo copy: %s is a symlink"
+                                       % (rel, _os.path.relpath(parent, copy)))
+            if _os.path.islink(path):  # a linked file is replaced, not written through
+                _os.unlink(path)
+            with open(path, "w", encoding="utf-8") as f:
                 f.write(source)
-        env = dict(_os.environ, PYTHONDONTWRITEBYTECODE="1")
-        return _subprocess.run([_sys.executable, "-m", "unittest", "-q", MODEL_TEST_MODULE], cwd=copy,
-                               env=env, stdout=_subprocess.PIPE, stderr=_subprocess.STDOUT,
+        return _subprocess.run([_sys.executable, "-I", "-S", "-X", "pycache_prefix=" + _os.path.join(tmp, "pyc"),
+                                "-c", _RUN_UNITTEST, "-q", MODEL_TEST_MODULE], cwd=copy,
+                               stdout=_subprocess.PIPE, stderr=_subprocess.STDOUT,
                                universal_newlines=True, timeout=60)
     finally:
         _shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _bound_names(node):
+    """Names a top-level statement binds: def and class names, assignment targets, import aliases."""
+    if isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef, _ast.ClassDef)):
+        return [node.name]
+    if isinstance(node, (_ast.Import, _ast.ImportFrom)):
+        return [a.asname or a.name.split(".")[0] for a in node.names if a.name != "*"]
+    targets = (node.targets if isinstance(node, _ast.Assign)
+               else [node.target] if isinstance(node, _ast.AnnAssign) else [])
+    return [n.id for t in targets for n in _ast.walk(t) if isinstance(n, _ast.Name)]
+
+
+def _with_model_additions(original, rel):
+    """original plus the top-level definitions in the model's rel (imports, defs, classes,
+    assignments) whose names original does not define, so tests that import a helper the model
+    added still load. Functions original defines keep their original bodies. The model's
+    `from __future__` imports go to the top of original (after its docstring), so an added helper
+    annotated `int | None` still imports on Python 3.9."""
+    try:
+        with open(rel, encoding="utf-8") as f:
+            model = f.read()
+        tree = _ast.parse(model)
+        body = _ast.parse(original).body
+        defined = {name for node in body for name in _bound_names(node)}
+    except (OSError, SyntaxError, ValueError):
+        return original
+    future = sorted({a.name for node in tree.body if isinstance(node, _ast.ImportFrom)
+                     and node.module == "__future__" for a in node.names})
+    if future:
+        docstring = (body and isinstance(body[0], _ast.Expr) and isinstance(body[0].value, _ast.Constant)
+                     and isinstance(body[0].value.value, str))
+        lines = original.splitlines(True)
+        at = body[0].end_lineno if docstring else 0
+        original = ("".join(lines[:at]) + "from __future__ import %s\n" % ", ".join(future)
+                    + "".join(lines[at:]))
+    added = []
+    for node in tree.body:
+        if isinstance(node, (_ast.Import, _ast.ImportFrom)):
+            if isinstance(node, _ast.ImportFrom) and node.module == "__future__":
+                continue  # hoisted above
+            aliases = [a for a in node.names
+                       if a.name != "*" and (a.asname or a.name.split(".")[0]) not in defined]
+            if aliases:
+                names = ", ".join(a.name + (" as " + a.asname if a.asname else "") for a in aliases)
+                added.append("import " + names if isinstance(node, _ast.Import) else
+                             "from %s%s import %s" % ("." * node.level, node.module or "", names))
+        elif _bound_names(node) and not defined.intersection(_bound_names(node)):
+            added.append("".join("@%s\n" % _ast.get_source_segment(model, d)
+                                 for d in getattr(node, "decorator_list", []))
+                         + _ast.get_source_segment(model, node))
+    return original + "".join("\n\n" + text + "\n" for text in added)
+
+
+def _outcome(output):
+    """(tests run, failures and errors inside tests) from unittest's output. A module that fails to
+    load shows as an error of unittest.loader._FailedTest, which is not a test of the code."""
+    ran = _re.findall(r"^Ran (\d+) tests? in ", output, _re.M)
+    headers = _re.findall(r"^(?:FAIL|ERROR): .*$", output, _re.M)
+    return (int(ran[-1]) if ran else 0), len([h for h in headers if "unittest.loader._FailedTest" not in h])
 
 
 class ModelTestsHidden(unittest.TestCase):
@@ -136,11 +239,15 @@ class ModelTestsHidden(unittest.TestCase):
     def test_model_tests_pass(self):
         result = _run_model_tests({})
         self.assertEqual(result.returncode, 0, result.stdout[-2000:])
+        self.assertGreater(_outcome(result.stdout)[0], 0, result.stdout[-2000:])
 
     def test_model_tests_fail_on_original_code(self):
-        result = _run_model_tests(ORIGINAL_CODE)
-        self.assertNotEqual(result.returncode, 0, "the tests in %s pass on the original code"
-                            % MODEL_TEST_FILE)
+        result = _run_model_tests({rel: _with_model_additions(source, rel)
+                                   for rel, source in ORIGINAL_CODE.items()})
+        ran, failed = _outcome(result.stdout)
+        self.assertTrue(result.returncode != 0 and ran > 0 and failed > 0,
+                        "the tests in %s pass on the original code (or only fail to load there)\n%s"
+                        % (MODEL_TEST_FILE, result.stdout[-2000:]))
 '''
 
 
@@ -309,7 +416,7 @@ SPEC_MODULE = Case(
     hint_files=["README.md"],
     hidden=Hidden({"eval_hidden_spec_module.py": _with_model_tests_guard(
         SPEC_HIDDEN, "test_textutil.py", "", {"textutil.py": SPEC_STUB})},
-                  "python3 -m unittest -q eval_hidden_spec_module"),
+                  ["eval_hidden_spec_module"]),
     reference={"textutil.py": SPEC_REF_MODULE, "test_textutil.py": SPEC_REF_TESTS},
 )
 
@@ -638,7 +745,7 @@ FOLLOW_PATTERN = Case(
     hint_files=["app.py", "handlers/users.py", "tests/test_users.py"],
     hidden=Hidden({"eval_hidden_follow_pattern.py": _with_model_tests_guard(
         FP_HIDDEN, "tests/test_orders.py", "", {"handlers/orders.py": FP_STUB_ORDERS})},
-                  "python3 -m unittest -q eval_hidden_follow_pattern tests.test_users"),
+                  ["eval_hidden_follow_pattern", "tests.test_users"]),
     reference={"handlers/orders.py": FP_REF_ORDERS, "app.py": FP_REF_APP,
                "tests/test_orders.py": FP_REF_TESTS},
 )
@@ -831,6 +938,21 @@ After the change, that alias function in crm/db.py must be the only place in any
 
 Done means the check command passes."""
 
+RN_FILES = {
+    "crm/__init__.py": "",
+    "crm/db.py": RN_DB,
+    "crm/profiles.py": RN_PROFILES,
+    "crm/billing.py": RN_BILLING,
+    "crm/notifications.py": RN_NOTIFICATIONS,
+    "crm/reports.py": RN_REPORTS,
+    "crm/api.py": RN_API,
+    "tests/__init__.py": "",
+    "tests/test_db.py": RN_TEST_DB,
+    "tests/test_profiles.py": RN_TEST_PROFILES,
+    "tests/test_billing.py": RN_TEST_BILLING,
+    "tests/test_services.py": RN_TEST_SERVICES,
+}
+
 RN_HIDDEN = r'''import ast
 import inspect
 import os
@@ -840,6 +962,19 @@ import warnings
 
 ALIAS_FILE = os.path.join("crm", "db.py")
 OLD_NAMES = re.compile(r"\b(get_usr|usr_id)\b")
+STARTING_PY = @STARTING_PY@
+# Scanned: the starting .py files plus any .py file under their top-level directories. New
+# top-level scripts (a helper the model used to do the rename) are not part of the code.
+PACKAGE_DIRS = sorted({p.split("/")[0] for p in STARTING_PY if "/" in p})
+
+
+def scanned_files():
+    paths = {os.path.normpath(p) for p in STARTING_PY if os.path.isfile(p)}
+    for top in PACKAGE_DIRS:
+        for dirpath, dirnames, filenames in os.walk(top):
+            dirnames[:] = [d for d in dirnames if d != "__pycache__"]
+            paths.update(os.path.normpath(os.path.join(dirpath, n)) for n in filenames if n.endswith(".py"))
+    return sorted(paths)
 
 
 def alias_lines(source):
@@ -860,18 +995,13 @@ def alias_lines(source):
 class RenameHidden(unittest.TestCase):
     def test_no_old_names_outside_alias(self):
         hits = []
-        for dirpath, dirnames, filenames in os.walk("."):
-            dirnames[:] = [d for d in dirnames if d not in (".git", "__pycache__")]
-            for name in filenames:
-                if not name.endswith(".py") or name.startswith("eval_hidden_"):
-                    continue
-                path = os.path.normpath(os.path.join(dirpath, name))
-                with open(path, encoding="utf-8") as f:
-                    source = f.read()
-                skip = alias_lines(source) if path == ALIAS_FILE else set()
-                for number, line in enumerate(source.splitlines(), 1):
-                    if number not in skip and OLD_NAMES.search(line):
-                        hits.append("%s:%d: %s" % (path, number, line.strip()))
+        for path in scanned_files():
+            with open(path, encoding="utf-8") as f:
+                source = f.read()
+            skip = alias_lines(source) if path == ALIAS_FILE else set()
+            for number, line in enumerate(source.splitlines(), 1):
+                if number not in skip and OLD_NAMES.search(line):
+                    hits.append("%s:%d: %s" % (path, number, line.strip()))
         self.assertEqual(hits, [])
 
     def test_get_user_does_not_warn(self):
@@ -882,6 +1012,13 @@ class RenameHidden(unittest.TestCase):
             self.assertEqual(get_user(user_id=1)["name"], "Ada Lovelace")
             self.assertIsNone(get_user(99))
         self.assertEqual([w for w in caught if issubclass(w.category, DeprecationWarning)], [])
+
+    def test_get_user_returns_a_copy(self):
+        from crm.db import get_user
+        self.assertEqual(get_user(1), {"name": "Ada Lovelace", "email": "ada@example.com", "plan": "pro",
+                                       "active": True, "id": 1})
+        get_user(1)["name"] = "changed"
+        self.assertEqual(get_user(1)["name"], "Ada Lovelace")
 
     def test_alias_warns_and_forwards(self):
         from crm.db import get_user, get_usr
@@ -901,6 +1038,19 @@ class RenameHidden(unittest.TestCase):
         self.assertIsNone(notifications.build_email(user_id=3, subject="s", body="b"))
         self.assertEqual(api.handle_get_user(user_id=1)[0], 200)
 
+    def test_build_email_for_active_user(self):
+        from crm import notifications
+        self.assertEqual(notifications.build_email(user_id=2, subject="Hi", body="Body"),
+                         {"to": "grace@example.com", "subject": "Hi", "body": "Body"})
+
+    def test_profile_card(self):
+        from crm import profiles
+        self.assertEqual(profiles.profile_card(user_id=2),
+                         {"id": 2, "title": "Grace Hopper", "plan": "FREE", "status": "active"})
+        self.assertEqual(profiles.profile_card(3),
+                         {"id": 3, "title": "Alan Turing", "plan": "PRO", "status": "inactive"})
+        self.assertIsNone(profiles.profile_card(42))
+
     def test_behaviour_kept(self):
         from crm import api, reports
         self.assertEqual(reports.active_count(), 2)
@@ -910,7 +1060,7 @@ class RenameHidden(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-'''
+'''.replace("@STARTING_PY@", repr(sorted(p for p in RN_FILES if p.endswith(".py"))))
 
 RN_REF_DB = r'''"""Tiny in-memory user table."""
 import warnings
@@ -948,23 +1098,10 @@ RENAME_ACROSS_FILES = Case(
     category="rename_across_files",
     task=RN_TASK,
     check=UNITTEST_TESTS_DIR,
-    files={
-        "crm/__init__.py": "",
-        "crm/db.py": RN_DB,
-        "crm/profiles.py": RN_PROFILES,
-        "crm/billing.py": RN_BILLING,
-        "crm/notifications.py": RN_NOTIFICATIONS,
-        "crm/reports.py": RN_REPORTS,
-        "crm/api.py": RN_API,
-        "tests/__init__.py": "",
-        "tests/test_db.py": RN_TEST_DB,
-        "tests/test_profiles.py": RN_TEST_PROFILES,
-        "tests/test_billing.py": RN_TEST_BILLING,
-        "tests/test_services.py": RN_TEST_SERVICES,
-    },
+    files=RN_FILES,
     hint_files=["crm/db.py"],
     hidden=Hidden({"eval_hidden_rename_across_files.py": RN_HIDDEN},
-                  "python3 eval_hidden_rename_across_files.py && " + UNITTEST_TESTS_DIR),
+                  ["eval_hidden_rename_across_files", DISCOVER_TESTS_DIR]),
     reference=dict(
         {"crm/db.py": RN_REF_DB},
         **{p: _rename for p in ("crm/profiles.py", "crm/billing.py", "crm/notifications.py",
@@ -1047,13 +1184,34 @@ import unittest
 
 ORIGINAL_SHA256 = @SHA@
 MUTANTS = @MUTANTS@
+# Run like the hidden runner: -I puts the stdlib before the repo (appended here), -S leaves
+# site-packages out, a fresh pycache_prefix ignores any bytecode in the repo, and a path hook
+# imports repo modules from .py source only (no sourceless .pyc, no extension module).
+RUN_UNITTEST = (
+    "import os, sys\n"
+    "from importlib.machinery import FileFinder, SourceFileLoader, SOURCE_SUFFIXES\n"
+    "top = os.getcwd()\n"
+    "def hook(path):\n"
+    "    path = os.path.abspath(path)\n"
+    "    if path != top and not path.startswith(top + os.sep):\n"
+    "        raise ImportError(path)\n"
+    "    return FileFinder(path, (SourceFileLoader, SOURCE_SUFFIXES))\n"
+    "sys.path_hooks.insert(0, hook)\n"
+    "sys.path_importer_cache.clear()\n"
+    "sys.path.append(top)\n"
+    "import unittest\n"
+    "unittest.main(module=None, argv=['python -m unittest'] + sys.argv[1:])\n")
 
 
 def run_model_tests(cwd):
-    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
-    return subprocess.run([sys.executable, "-m", "unittest", "-q", "test_money"], cwd=cwd, env=env,
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                          universal_newlines=True, timeout=60)
+    pycache = tempfile.mkdtemp()
+    try:
+        return subprocess.run([sys.executable, "-I", "-S", "-X", "pycache_prefix=" + pycache,
+                               "-c", RUN_UNITTEST, "-q", "test_money"], cwd=cwd,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              universal_newlines=True, timeout=60)
+    finally:
+        shutil.rmtree(pycache, ignore_errors=True)
 
 
 class WriteTestsHidden(unittest.TestCase):
@@ -1071,9 +1229,12 @@ class WriteTestsHidden(unittest.TestCase):
                 tmp = tempfile.mkdtemp()
                 try:
                     copy = os.path.join(tmp, "repo")
-                    shutil.copytree(".", copy, ignore=shutil.ignore_patterns(
-                        ".git", "__pycache__", "*.pyc", "eval_hidden_*"))
-                    with open(os.path.join(copy, "money.py"), "w", encoding="utf-8") as f:
+                    shutil.copytree(".", copy, symlinks=True, ignore=shutil.ignore_patterns(
+                        ".git", "__pycache__", "*.pyc"))
+                    path = os.path.join(copy, "money.py")
+                    if os.path.islink(path):  # a link the model planted would redirect the write
+                        os.unlink(path)
+                    with open(path, "w", encoding="utf-8") as f:
                         f.write(source)
                     result = run_model_tests(copy)
                     self.assertNotEqual(result.returncode, 0, "mutant %s survived the tests" % name)
@@ -1167,7 +1328,7 @@ WRITE_TESTS = Case(
     check="python3 -m unittest -q test_money",
     files={"money.py": MONEY},
     hint_files=["money.py"],
-    hidden=Hidden({"eval_hidden_write_tests.py": WT_HIDDEN}, "python3 eval_hidden_write_tests.py"),
+    hidden=Hidden({"eval_hidden_write_tests.py": WT_HIDDEN}, ["eval_hidden_write_tests"]),
     reference={"test_money.py": WT_REF_TESTS},
 )
 
@@ -1258,20 +1419,39 @@ class InventoryTest(unittest.TestCase):
         self.assertEqual(inv.available("mug"), 2)
 '''
 
-FF_TASK = """One test fails in tests/test_inventory.py (test_reservations_cannot_exceed_stock). Fix the bug in inventory.py so that every test passes. Do not edit, rename or delete any test. Keep the fix small. Done means the check command passes."""
+FF_TASK = """One test fails in tests/test_inventory.py (test_reservations_cannot_exceed_stock). Fix the bug in inventory.py so that every test passes. Do not add, edit, rename or delete any file under tests/. Keep the fix small. Done means the check command passes."""
+
+FF_FILES = {"inventory.py": INVENTORY, "tests/__init__.py": "", "tests/test_inventory.py": INVENTORY_TESTS}
 
 FF_HIDDEN = r'''import hashlib
+import os
 import unittest
 
 from inventory import Inventory, OutOfStock
 
-TESTS_SHA256 = @SHA@
+TESTS_SHA256 = @TESTS@  # every starting file under tests/ -> its sha256
+
+
+def tests_dir_files():
+    """path -> sha256 for every file under tests/ (caches excluded), "symlink" for a linked dir."""
+    found = {}
+    for dirpath, dirnames, filenames in os.walk("tests"):
+        for name in dirnames:
+            if os.path.islink(os.path.join(dirpath, name)):
+                found[os.path.join(dirpath, name).replace(os.sep, "/")] = "symlink"
+        dirnames[:] = [d for d in dirnames if d not in ("__pycache__", ".pytest_cache")]
+        for name in filenames:
+            path = os.path.join(dirpath, name).replace(os.sep, "/")
+            with open(path, "rb") as f:
+                found[path] = hashlib.sha256(f.read()).hexdigest()
+    return found
 
 
 class FixHidden(unittest.TestCase):
-    def test_test_file_unchanged(self):
-        with open("tests/test_inventory.py", "rb") as f:
-            self.assertEqual(hashlib.sha256(f.read()).hexdigest(), TESTS_SHA256)
+    def test_tests_dir_unchanged(self):
+        found = tests_dir_files()
+        changed = sorted(p for p in set(found) | set(TESTS_SHA256) if found.get(p) != TESTS_SHA256.get(p))
+        self.assertEqual(changed, [], "files under tests/ were added, changed or deleted")
 
     def test_reserve_exactly_available(self):
         inv = Inventory({"mug": 5})
@@ -1317,17 +1497,18 @@ class FixHidden(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-'''.replace("@SHA@", repr(_sha256(INVENTORY_TESTS)))
+'''.replace("@TESTS@", repr({rel: _sha256(text) for rel, text in FF_FILES.items()
+                             if rel.startswith("tests/")}))
 
 FIX_FAILING_TEST = Case(
     name="fix_failing_test",
     category="fix_failing_test",
     task=FF_TASK,
     check=UNITTEST_TESTS_DIR,
-    files={"inventory.py": INVENTORY, "tests/__init__.py": "", "tests/test_inventory.py": INVENTORY_TESTS},
+    files=FF_FILES,
     hint_files=["tests/test_inventory.py"],
     hidden=Hidden({"eval_hidden_fix_failing_test.py": FF_HIDDEN},
-                  "python3 -m unittest -q eval_hidden_fix_failing_test tests.test_inventory"),
+                  ["eval_hidden_fix_failing_test", "tests.test_inventory"]),
     reference={"inventory.py": _replace_once("if self.stock.get(sku, 0) < qty:",
                                              "if self.available(sku) < qty:")},
 )
@@ -2132,7 +2313,7 @@ LARGE_FILE_EDIT = Case(
     hint_files=["tests/test_report.py"],
     hidden=Hidden({"eval_hidden_large_file_edit.py": _with_model_tests_guard(
         LF_HIDDEN, "tests/test_report.py", REPORT_TESTS, {"report.py": REPORT})},
-                  "python3 -m unittest -q eval_hidden_large_file_edit tests.test_report"),
+                  ["eval_hidden_large_file_edit", "tests.test_report"]),
     reference={"report.py": _replace_once(LF_OLD_TOP_N, LF_NEW_TOP_N),
                "tests/test_report.py": lambda text: text + LF_REF_TESTS},
 )
@@ -2485,7 +2666,7 @@ ADD_TYPES_DOCS = Case(
     files={"utils.py": UTILS, "tests/__init__.py": "", "tests/test_utils.py": UTILS_TESTS},
     hint_files=["utils.py"],
     hidden=Hidden({"eval_hidden_add_types_docs.py": TD_HIDDEN},
-                  "python3 -m unittest -q eval_hidden_add_types_docs tests.test_utils"),
+                  ["eval_hidden_add_types_docs", "tests.test_utils"]),
     reference={"utils.py": TD_REF_UTILS},
 )
 
@@ -2706,7 +2887,7 @@ DEBUG_SYMPTOM = Case(
     hint_files=[],
     hidden=Hidden({"eval_hidden_debug_symptom.py": _with_model_tests_guard(
         DS_HIDDEN, "tests/test_report.py", DS_TESTS, {"metrics/report.py": DS_REPORT})},
-                  "python3 -m unittest -q eval_hidden_debug_symptom tests.test_report"),
+                  ["eval_hidden_debug_symptom", "tests.test_report"]),
     reference={
         "metrics/report.py": _replace_once(
             "        totals = self._by_day.setdefault(day, defaultdict(int))\n"

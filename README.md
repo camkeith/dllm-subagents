@@ -139,13 +139,28 @@ python3 scripts/evals.py --case write_tests --keep          # one job, keep the 
 python3 scripts/evals.py --out results.json                 # also write every run as JSON (after each run)
 ```
 
+A run passes when the agent finishes with status `done` and the hidden check passes. The hidden tests never touch the repo: `scripts/evals.py` sends their sources, and the ids of the tests they define, to `scripts/eval_hidden_runner.py` on stdin, and the runner loads them from memory. The harness starts the runner with its own interpreter (an absolute path, not a `python3` looked up on the `PATH` the model could change), with `-I -S`, a fresh, empty bytecode cache and the repo last on `sys.path`. The runner writes a per-run nonce to a private copy of its stdout, and exits at once, only when all of these hold:
+
+- Every expected hidden test, and every other test it loaded (at least one), counted a success in the runner's own result class, with no failure, error or skip. A skip anywhere in the graded suite fails the case, in a test the model wrote too: that is deliberate, since raising `SkipTest` from model code is an easy way to fake a pass.
+- The suite was built from objects bound before any model code ran: the hidden modules the runner made (not whatever `sys.modules` holds later), the stdlib `TestSuite` class, its loader, and its checker with every builtin the checker uses.
+- Compared before and after the run, no function, class or other descriptor in `unittest`'s modules and classes, in `builtins` or in the hidden test classes was replaced, added or removed, and no function there got different code or defaults. A change undone before the run ends is not seen. Plain settings such as `TestCase.maxDiff = None`, and the hidden modules' other functions and data, are not compared.
+- Repo modules were imported from `.py` source only (a path hook), so neither a `.pyc` outside `__pycache__` nor an extension module stood in for one, also through a symlinked directory.
+
+The processes that run the model's own tests (in `write_tests` and the tests guard) start the same way: `-I -S`, a fresh bytecode cache, source-only imports and the repo last on `sys.path`. The runner's output is capped (64 MiB per file, and only the ends are read back) and its process group is always killed, even on Ctrl-C.
+
+This stops accidental and naive passes: early exits, skips, a swapped or narrowed hidden module, patched `unittest` or builtins (code swapped into an existing function included), planted or sourceless bytecode, a shimmed interpreter, and a redirected or buried nonce. It does not stop model code written to beat the runner. That code runs inside the grader process, so it can, for example, read the nonce from the runner's frames; and a model with unrestricted bash can also leave a detached process running during the check, edit the harness files, or plant modules in a writable stdlib directory. Real isolation, an open P1 item in `TODOS.md`, would stop those.
+
+The per-case and per-category summaries count provider failures in an `errors` column and leave them out of the pass rate: rate is passes / (runs - errors), shown as `-` when every run hit a provider error. A provider failure is a model call that failed for good with no HTTP status (such as a network error or an unreadable reply), a redirect, a 401, 402 (out of credits), 403, 404 or 408, a 429 rate limit, or a 5xx server error. Any other 4xx (400, 413, 422) rejects a request the run built, such as one with too long a context, so it counts as a failed run, as does a run the model itself ended in status `error` (such as three replies in a row without a valid tool call). Each row in `--out` records this as `provider_error`, with the status in `http_status`. A provider failure the client was still retrying when the run's time ran out ends the run as `limit_reached`, which counts as a failed run.
+
+The hidden checks are hidden, not secret. The agent and the hidden check run with `HOME` and `TMPDIR` pointing at a throwaway directory inside the run's temp dir, so the real home and other kept runs are not the obvious place to look, but the model's `bash` is not sandboxed: it can still find `scripts/eval_cases.py` (or a kept run) and read the checks. The scores measure models that do the job, not ones that hunt for the grader.
+
 | Job | What it asks for | Hidden check |
 | --- | --- | --- |
 | `spec_module` | Build `slugify` from a written spec, with tests | Spec tests, edge cases included |
 | `follow_pattern` | Add an orders handler following the users handler | Behaviour per the brief, routes registered |
-| `rename_across_files` | Rename a function and keyword across a small package (10 files change), keep a deprecated alias | No old names left, alias warns and forwards |
+| `rename_across_files` | Rename a function and keyword across a small package (10 files change), keep a deprecated alias | No old names left, alias warns and forwards, behaviour kept |
 | `write_tests` | Write tests for existing money parsing code | Tests pass on the original and fail on 3 planted bugs |
-| `fix_failing_test` | Make a failing test pass without editing tests | Tests untouched, extra tests pass |
+| `fix_failing_test` | Make a failing test pass without editing tests | Every file under `tests/` untouched, extra tests pass |
 | `large_file_edit` | Change one function in a 600-line file | New behaviour, every other function unchanged |
 | `add_types_docs` | Add type hints and docstrings | Every public function annotated, behaviour unchanged |
 | `debug_symptom` | Find a bug from a symptom report only | A test reproducing the symptom |

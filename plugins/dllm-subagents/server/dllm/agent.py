@@ -55,18 +55,30 @@ class AgentResult:
     seconds: float
     input_tokens: int
     output_tokens: int
+    provider_error: bool = False  # status error because the provider failed, not the model
+    http_status: Optional[int] = None  # the HTTP status of the provider error that ended the run
 
 
 class _Stop(Exception):
     """Control flow: ends the run with the given status."""
 
     def __init__(self, status: str, *, limit: Optional[str] = None, error: Optional[str] = None,
-                 check_cut: bool = False):
+                 check_cut: bool = False, provider: bool = False, http_status: Optional[int] = None):
         super().__init__(status)
         self.status = status
         self.limit = limit
         self.error = error
         self.check_cut = check_cut  # the run's time limit cut the check short: not a check failure
+        self.provider = provider  # the provider failed (LLMError), not the model or the harness
+        self.http_status = http_status
+
+
+def _provider_failure(status: Optional[int]) -> bool:
+    """Whether a model call that failed with this HTTP status is the provider's failure: no status
+    (a network error), below 400, 401, 402 (out of credits), 403, 404, 408 (request timeout), 429
+    or 500 and up. Other 4xx (400, 413, 422) reject the request the run built, so they count
+    against the run."""
+    return status is None or status < 400 or status in (401, 402, 403, 404, 408, 429) or status >= 500
 
 
 def _file_bytes(workdir: Path, path: object) -> Optional[bytes]:
@@ -199,7 +211,8 @@ class Agent:
                 raise _Stop("cancelled")
             if isinstance(exc, DeadlineReached):  # the run's time ran out, not a provider failure
                 raise _Stop("limit_reached", limit="max_seconds", error=str(exc))
-            raise _Stop("error", error=str(exc))
+            raise _Stop("error", error=str(exc), provider=_provider_failure(exc.status),
+                        http_status=exc.status)
         self.input_tokens += completion.input_tokens
         self.output_tokens += completion.output_tokens
         self.messages.append(self._scrub_message(completion.message))
@@ -408,6 +421,8 @@ class Agent:
             seconds=self._seconds(),
             input_tokens=self.input_tokens,
             output_tokens=self.output_tokens,
+            provider_error=stop.provider,
+            http_status=stop.http_status,
         )
 
     def _save(self) -> None:
